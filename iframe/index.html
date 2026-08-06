@@ -27,7 +27,7 @@
 						<div class="mode-card-title" data-i18n="通过原理图匹配">通过原理图匹配</div>
 						<div class="mode-card-desc" data-i18n="自动读取当前原理图的器件数据，按位号匹配立创器件库">自动读取当前原理图的器件数据，按位号匹配立创器件库</div>
 						<label class="mode-card-toggle" onclick="event.stopPropagation()">
-							<input type="checkbox" id="getAllPages"> <span data-i18n="获取全部图页器件">获取全部图页器件</span>
+							<input type="checkbox" id="getAllPages"> <span data-i18n="获取全部原理图器件">获取全部原理图器件</span>
 						</label>
 					</div>
 					<div class="mode-card" onclick="document.getElementById('fileInput').click()">
@@ -87,7 +87,8 @@
 		<div class="toast-container" id="toastContainer"></div>
 		<div id="modalContainer"></div>
 
-		<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+		<script src="/iframe/vendor/jszip.min.js"></script>
+		<script src="/iframe/core.js"></script>
 		<script src="/iframe/app.js"></script>
 	</body>
 </html>

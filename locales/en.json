@@ -167,6 +167,7 @@
 	"设置": "Settings",
 	"保存并绑定": "Save & Bind",
 	"获取全部图页器件": "Get all page components",
+	"获取全部原理图器件": "Get components from all schematics",
 	"设计位号": "Designator",
 	"元件名称": "Component Name",
 	"参考编号": "Reference",
@@ -226,5 +227,9 @@
 	"批量绑定 ${1}/${2}": "Batch Bind ${1}/${2}",
 	"批量绑定完成": "Batch Bind Complete",
 	"全选": "Select All",
-	"完成": "Done"
+	"完成": "Done",
+	"未找到对应原理图器件": "Schematic component not found",
+	"定位原理图器件失败": "Failed to locate schematic component",
+	"工程库无创建权限，已使用目标器件符号": "Project library permission denied; used the target device symbol",
+	"目标器件信息不完整或无可用库权限": "Target device data is incomplete or library access is unavailable"
 }
