@@ -10,12 +10,13 @@
 	// 提前定义，防止 onclick 在 init() 完成前触发时报错
 	window.__app = window.__app || {};
 	const PLUGIN_TAG = '[BomSmartMatch]';
-	const { escapeHtml, escapeAttr, sanitizeImageUrl, makeInstanceKey, stableHash, LruCache } = BomCore;
+	const { escapeHtml, escapeAttr, sanitizeImageUrl, makeInstanceKey, stableHash, createSearchQueue, LruCache, hasVisiblePixels, readFootprintPreviewSource } = BomCore;
 
 	// ============ 状态管理 ============
 	let bomData = []; // 分组后的 BOM 数据
 	let matchResults = {}; // 匹配结果缓存 { groupKey: { bestMatch, candidates, matchScore } }
 	let bindStatus = {}; // 绑定状态 { designator: { bound, deviceInfo } }
+	let schematicDevices = new Map(); // 图页实例键 → 原理图器件预览数据
 	let currentDetailKey = ''; // 当前详情面板展示的分组 key
 	let selectedCandidateIdx = {}; // { groupKey: number } 当前选中的候选索引
 	const selectedDesignators = new Set();
@@ -68,6 +69,7 @@
 	];
 	const sortState = { key: '', direction: '' }; // direction: 'asc' | 'desc' | ''
 	let columnResizeState = { active: false, colKey: '', startX: 0, startWidth: 0 };
+	let columnConfigSave = Promise.resolve();
 
 	// ============ DOM 引用 ============
 	const $ = s => document.querySelector(s);
@@ -289,13 +291,12 @@
 	}
 
 	/** 保存列配置 */
-	async function saveColumnConfig() {
-		try {
-			await eda.sys_Storage.setExtensionUserConfig('tableColumnConfig', JSON.stringify(tableColumns));
-		}
-		catch (err) {
-			console.warn(PLUGIN_TAG, 'Failed to save column config:', err);
-		}
+	function saveColumnConfig() {
+		const config = JSON.stringify(tableColumns);
+		columnConfigSave = columnConfigSave
+			.then(() => eda.sys_Storage.setExtensionUserConfig('tableColumnConfig', config))
+			.catch(err => console.warn(PLUGIN_TAG, 'Failed to save column config:', err));
+		return columnConfigSave;
 	}
 
 	/** 动态渲染表头 */
@@ -309,15 +310,16 @@
 			const style = `width:${col.width}px;min-width:${col.width}px;`;
 			const sortClass = sortState.key === col.key ? ' sort-active' : '';
 			if (col.key === 'checkbox') {
-				html += `<th style="${style}"><span class="th-columns-btn" onclick="window.__app.openColumnConfigModal()" title="${i18n('列设置')}">⚙</span> <input type="checkbox" id="selectAllCheckbox" title="${i18n('全选')}" onchange="window.__app.toggleSelectAll()"></th>`;
+				html += `<th style="${style}"><input type="checkbox" id="selectAllCheckbox" title="${i18n('全选')}" onchange="window.__app.toggleSelectAll()"></th>`;
 			}
 			else {
 				const sortIndicator = col.sortable ? `<span class="sort-indicator">${sortState.key === col.key ? (sortState.direction === 'asc' ? '▲' : '▼') : '▲'}</span>` : '';
-				const onclick = col.sortable ? `onclick="window.__app.toggleColumnSort('${col.key}')"` : '';
-				const resizeHandle = !col.fixed ? `<span class="col-resize-handle" data-col="${col.key}"></span>` : '';
+				const key = escapeAttr(col.key);
+				const onclick = col.sortable ? 'onclick="window.__app.toggleColumnSort(this.dataset.col)"' : '';
+				const resizeHandle = !col.fixed ? `<span class="col-resize-handle" data-col="${key}"></span>` : '';
 				const draggable = !col.fixed ? 'draggable="true"' : '';
-				const dragEvents = !col.fixed ? `ondragstart="window.__app.onColumnDragStart(event,'${col.key}')" ondragover="window.__app.onColumnDragOver(event)" ondragenter="window.__app.onColumnDragEnter(event,'${col.key}')" ondragleave="window.__app.onColumnDragLeave(event)" ondrop="window.__app.onColumnDrop(event,'${col.key}')" ondragend="window.__app.onColumnDragEnd(event)"` : '';
-				html += `<th style="${style}" class="${sortClass}" ${onclick} ${draggable} ${dragEvents} data-col="${col.key}" data-i18n="${col.label}">${i18n(col.label)}${sortIndicator}${resizeHandle}</th>`;
+				const dragEvents = !col.fixed ? 'ondragstart="window.__app.onColumnDragStart(event,this.dataset.col)" ondragover="window.__app.onColumnDragOver(event)" ondragenter="window.__app.onColumnDragEnter(event,this.dataset.col)" ondragleave="window.__app.onColumnDragLeave(event)" ondrop="window.__app.onColumnDrop(event,this.dataset.col)" ondragend="window.__app.onColumnDragEnd(event)"' : '';
+				html += `<th style="${style}" class="${sortClass}" ${onclick} ${draggable} ${dragEvents} data-col="${key}" data-i18n="${escapeAttr(col.label)}">${escapeHtml(i18n(col.label))}${sortIndicator}${resizeHandle}</th>`;
 			}
 		}
 		html += '</tr>';
@@ -510,159 +512,221 @@
 		});
 	}
 
-	/** 打开列配置弹窗 */
 	function openColumnConfigModal() {
-		// 可排序的非固定列（内置 + 自定义）
-		const sortableCols = tableColumns.filter(col => !col.fixed);
-		const sortableHtml = sortableCols
-			.map((col, idx) => {
-				const isCustom = col.key.startsWith('custom_');
-				const removeBtn = isCustom ? `<button class="btn-icon" style="margin-left:auto;font-size:12px;color:var(--danger);" onclick="event.stopPropagation();window.__app.removeCustomColumn('${col.key}')" title="${i18n('移除')}">✕</button>` : '';
-				return `<div class="col-item" draggable="true" data-key="${col.key}" data-idx="${idx}">
-					<span class="col-drag-handle">⠿</span>
-					<input type="checkbox" ${col.visible ? 'checked' : ''} onclick="event.stopPropagation()" onchange="window.__app.toggleColumn('${col.key}', this.checked)">
-					<span>${col.label}</span>
-					${removeBtn}
-				</div>`;
-			})
-			.join('');
-
-		// 可添加的 BOM 列
-		const existingKeys = new Set(tableColumns.map(c => c.key));
-		const availableCols = bomColumns.filter(h => !existingKeys.has(`custom_${h}`));
-		const addHtml = availableCols.length > 0
-			? `<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
-				<div style="font-size:12px;color:var(--text-secondary);margin-bottom:6px;">${i18n('添加BOM数据列')}</div>
-				<div style="display:flex;flex-wrap:wrap;gap:6px;">
-					${availableCols.map(h => `<button class="btn btn-outline btn-xs" onclick="window.__app.addCustomColumn('${h}')">+ ${h}</button>`).join('')}
-				</div>
-			</div>`
-			: '';
-
-		modalContainer.innerHTML = `<div class="modal-overlay">
-			<div class="modal" style="width:400px;">
-				<div class="modal-header">
-					<h3>${i18n('列设置')}</h3>
-					<button class="btn-icon" onclick="this.closest('.modal-overlay').remove()">✕</button>
-				</div>
-				<div class="modal-body">
-					<div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px;">${i18n('拖拽列名可调整顺序')}</div>
-					<div id="colSortList">${sortableHtml}</div>
-					${addHtml}
-					<div style="margin-top:16px;text-align:right;">
-						<button class="btn btn-primary btn-sm" onclick="this.closest('.modal-overlay').remove()">${i18n('完成')}</button>
+		const opener = document.activeElement;
+		modalContainer.innerHTML = `<dialog id="columnSettings" class="column-settings" aria-labelledby="columnSettingsTitle">
+			<header class="column-settings-header">
+				<h2 id="columnSettingsTitle">${i18n('列设置')}</h2>
+				<button type="button" class="btn-icon column-settings-close" data-action="close" aria-label="${escapeAttr(i18n('关闭'))}">×</button>
+			</header>
+			<div class="column-settings-body">
+				<section class="column-settings-section" aria-labelledby="configuredColumnsTitle">
+					<div class="column-settings-section-header">
+						<h3 id="configuredColumnsTitle">${i18n('表格列')}</h3>
+						<span id="columnVisibilityCount" class="column-settings-count" role="status"></span>
 					</div>
-				</div>
+					<p class="column-settings-hint">${i18n('勾选显示列，拖拽或使用箭头调整顺序')}</p>
+					<div id="colSortList" class="column-settings-list"></div>
+				</section>
+				<section class="column-settings-section column-settings-available" aria-labelledby="bomColumnsTitle">
+					<div class="column-settings-section-header">
+						<h3 id="bomColumnsTitle">${i18n('添加BOM数据列')}</h3>
+					</div>
+					<input type="search" id="columnSettingsSearch" class="search-input column-settings-search"
+						aria-label="${escapeAttr(i18n('搜索 BOM 字段'))}" placeholder="${escapeAttr(i18n('搜索 BOM 字段'))}">
+					<div id="availableColumnList" class="column-settings-list"></div>
+				</section>
 			</div>
-		</div>`;
+			<footer class="column-settings-footer">
+				<button type="button" class="btn btn-primary" data-action="close">${i18n('完成')}</button>
+			</footer>
+		</dialog>`;
 
-		// 初始化拖拽排序
+		const dialog = document.getElementById('columnSettings');
+		const search = document.getElementById('columnSettingsSearch');
+		search.addEventListener('input', renderAvailableColumns);
+		dialog.addEventListener('close', () => {
+			dialog.remove();
+			if (opener?.isConnected)
+				opener.focus();
+		});
+		dialog.addEventListener('change', (event) => {
+			const toggle = event.target.closest('input[data-key]');
+			if (toggle)
+				toggleColumn(toggle.dataset.key, toggle.checked);
+		});
+		dialog.addEventListener('click', (event) => {
+			const button = event.target.closest('button[data-action]');
+			if (!button)
+				return;
+			const { action, key } = button.dataset;
+			if (action === 'close') {
+				dialog.close();
+			}
+			else if (action === 'add') {
+				addCustomColumn(key);
+				search.focus();
+			}
+			else if (action === 'remove') {
+				const next = button.closest('.col-item').nextElementSibling || button.closest('.col-item').previousElementSibling;
+				removeCustomColumn(key);
+				focusConfiguredColumn(next?.dataset.key);
+			}
+			else {
+				const row = button.closest('.col-item');
+				const target = action === 'up' ? row.previousElementSibling : row.nextElementSibling;
+				moveConfiguredColumn(key, target?.dataset.key);
+				focusConfiguredColumn(key, action);
+			}
+		});
+		renderConfiguredColumns();
+		renderAvailableColumns();
 		initColumnDragSort();
+		dialog.showModal();
+		dialog.querySelector('.column-settings-close').focus();
 	}
 
-	/** 列设置弹窗内的拖拽排序 */
-	function initColumnDragSort() {
+	function renderConfiguredColumns() {
 		const list = document.getElementById('colSortList');
 		if (!list)
 			return;
-		let dragItem = null;
-
-		list.querySelectorAll('.col-item').forEach((item) => {
-			item.addEventListener('dragstart', (e) => {
-				dragItem = item;
-				item.classList.add('col-dragging');
-				e.dataTransfer.effectAllowed = 'move';
-				e.dataTransfer.setData('text/plain', item.dataset.key);
-			});
-
-			item.addEventListener('dragend', () => {
-				if (dragItem)
-					dragItem.classList.remove('col-dragging');
-				dragItem = null;
-				list.querySelectorAll('.col-drag-over').forEach(el => el.classList.remove('col-drag-over'));
-			});
-
-			item.addEventListener('dragover', (e) => {
-				e.preventDefault();
-				e.dataTransfer.dropEffect = 'move';
-				if (item !== dragItem) {
-					item.classList.add('col-drag-over');
-				}
-			});
-
-			item.addEventListener('dragleave', () => {
-				item.classList.remove('col-drag-over');
-			});
-
-			item.addEventListener('drop', (e) => {
-				e.preventDefault();
-				item.classList.remove('col-drag-over');
-				if (!dragItem || item === dragItem)
-					return;
-
-				const fromKey = dragItem.dataset.key;
-				const toKey = item.dataset.key;
-				const fromIdx = tableColumns.findIndex(c => c.key === fromKey);
-				const toIdx = tableColumns.findIndex(c => c.key === toKey);
-				if (fromIdx < 0 || toIdx < 0)
-					return;
-
-				// 移动位置
-				const [moved] = tableColumns.splice(fromIdx, 1);
-				tableColumns.splice(toIdx, 0, moved);
-
-				// 刷新弹窗和表格
-				saveColumnConfig();
-				openColumnConfigModal();
-				renderTableHead();
-				renderTable(searchInput.value);
-			});
-		});
+		const columns = tableColumns.filter(col => !col.fixed);
+		const scroll = list.scrollTop;
+		list.innerHTML = columns.map((col, idx) => {
+			const key = escapeAttr(col.key);
+			const label = col.key.startsWith('custom_') ? getBomColumnLabel(col.label) : i18n(col.label);
+			const up = escapeAttr(i18n('上移 ${1}', label));
+			const down = escapeAttr(i18n('下移 ${1}', label));
+			const remove = escapeAttr(i18n('移除 ${1}', label));
+			return `<div class="col-item" data-key="${key}">
+				<span class="col-drag-handle" draggable="true" aria-hidden="true">⠿</span>
+				<label class="column-settings-toggle"><input type="checkbox" data-key="${key}" ${col.visible ? 'checked' : ''}><span>${escapeHtml(label)}</span></label>
+				<div class="column-settings-actions">
+					<button type="button" class="column-settings-icon" data-action="up" data-key="${key}" title="${up}" aria-label="${up}" ${idx === 0 ? 'disabled' : ''}>↑</button>
+					<button type="button" class="column-settings-icon" data-action="down" data-key="${key}" title="${down}" aria-label="${down}" ${idx === columns.length - 1 ? 'disabled' : ''}>↓</button>
+					${col.key.startsWith('custom_') ? `<button type="button" class="column-settings-icon column-settings-remove" data-action="remove" data-key="${key}" title="${remove}" aria-label="${remove}">×</button>` : '<span class="column-settings-action-space" aria-hidden="true"></span>'}
+				</div>
+			</div>`;
+		}).join('');
+		list.scrollTop = scroll;
+		updateColumnVisibilityCount();
 	}
 
-	/** 切换列可见性 */
-	function toggleColumn(key, visible) {
-		const col = tableColumns.find(c => c.key === key);
-		if (col) {
-			col.visible = visible;
-			saveColumnConfig();
-			renderTableHead();
-			renderTable(searchInput.value);
-		}
+	function focusConfiguredColumn(key, action) {
+		const list = document.getElementById('colSortList');
+		const row = [...list.children].find(item => item.dataset.key === key) || list.firstElementChild;
+		const button = action && row?.querySelector(`button[data-action="${action}"]:not(:disabled)`);
+		(button || row?.querySelector('input'))?.focus();
 	}
 
-	/** 添加自定义 BOM 数据列 */
-	function addCustomColumn(header) {
-		const key = `custom_${header}`;
-		if (tableColumns.find(c => c.key === key))
+	function updateColumnVisibilityCount() {
+		const count = document.getElementById('columnVisibilityCount');
+		if (!count)
 			return;
-		// 在 actions 列之前插入
-		const actionsIdx = tableColumns.findIndex(c => c.key === 'actions');
-		tableColumns.splice(actionsIdx, 0, {
-			key,
-			label: header,
-			visible: true,
-			fixed: false,
-			width: 120,
-			sortable: true,
+		const columns = tableColumns.filter(col => !col.fixed);
+		count.textContent = i18n('显示 ${1} / ${2} 列', columns.filter(col => col.visible).length, columns.length);
+	}
+
+	function renderAvailableColumns() {
+		const list = document.getElementById('availableColumnList');
+		if (!list)
+			return;
+		const query = document.getElementById('columnSettingsSearch').value.trim().toLowerCase();
+		const existing = new Set(tableColumns.map(col => col.key));
+		const fields = bomColumns.filter(field => !existing.has(`custom_${field}`));
+		const results = fields.filter(field => field.toLowerCase().includes(query) || getBomColumnLabel(field).toLowerCase().includes(query));
+		list.innerHTML = results.length
+			? results.map(field => `<button type="button" class="column-settings-add" data-action="add" data-key="${escapeAttr(field)}"><span aria-hidden="true">+</span>${escapeHtml(getBomColumnLabel(field))}</button>`).join('')
+			: `<p class="column-settings-empty">${i18n(fields.length ? '未找到匹配的字段' : '没有可添加的 BOM 字段')}</p>`;
+	}
+
+	function initColumnDragSort() {
+		const list = document.getElementById('colSortList');
+		let source;
+		let hovered;
+		const clear = () => {
+			source?.classList.remove('col-dragging');
+			hovered?.classList.remove('col-drag-over');
+			source = hovered = null;
+		};
+		list.addEventListener('dragstart', (event) => {
+			const handle = event.target.closest('.col-drag-handle');
+			if (!handle)
+				return;
+			source = handle.closest('.col-item');
+			source.classList.add('col-dragging');
+			event.dataTransfer.effectAllowed = 'move';
+			event.dataTransfer.setData('text/plain', source.dataset.key);
 		});
+		list.addEventListener('dragover', (event) => {
+			const target = event.target.closest('.col-item');
+			if (!source || !target)
+				return;
+			event.preventDefault();
+			event.dataTransfer.dropEffect = 'move';
+			hovered?.classList.remove('col-drag-over');
+			hovered = target === source ? null : target;
+			hovered?.classList.add('col-drag-over');
+		});
+		list.addEventListener('drop', (event) => {
+			if (!source)
+				return;
+			event.preventDefault();
+			const from = source.dataset.key;
+			const to = event.target.closest('.col-item')?.dataset.key;
+			clear();
+			moveConfiguredColumn(from, to);
+		});
+		list.addEventListener('dragend', clear);
+	}
+
+	function moveConfiguredColumn(fromKey, toKey) {
+		const from = tableColumns.findIndex(col => !col.fixed && col.key === fromKey);
+		const to = tableColumns.findIndex(col => !col.fixed && col.key === toKey);
+		if (from < 0 || to < 0 || from === to)
+			return;
+		const [column] = tableColumns.splice(from, 1);
+		tableColumns.splice(to, 0, column);
+		applyColumnConfig();
+		renderConfiguredColumns();
+	}
+
+	function applyColumnConfig() {
 		saveColumnConfig();
 		renderTableHead();
 		renderTable(searchInput.value);
-		openColumnConfigModal(); // 刷新弹窗
 	}
 
-	/** 移除自定义列 */
-	function removeCustomColumn(key) {
-		const idx = tableColumns.findIndex(c => c.key === key);
-		if (idx >= 0) {
-			tableColumns.splice(idx, 1);
-			saveColumnConfig();
-			renderTableHead();
-			renderTable(searchInput.value);
-			openColumnConfigModal(); // 刷新弹窗
+	function toggleColumn(key, visible) {
+		const col = tableColumns.find(c => c.key === key && !c.fixed);
+		if (col) {
+			col.visible = visible;
+			applyColumnConfig();
+			updateColumnVisibilityCount();
 		}
 	}
+
+	function addCustomColumn(header) {
+		const key = `custom_${header}`;
+		if (!bomColumns.includes(header) || tableColumns.some(col => col.key === key))
+			return;
+		const actionsIdx = tableColumns.findIndex(col => col.key === 'actions');
+		tableColumns.splice(actionsIdx, 0, { key, label: header, visible: true, fixed: false, width: 120, sortable: true });
+		applyColumnConfig();
+		renderConfiguredColumns();
+		renderAvailableColumns();
+	}
+
+	function removeCustomColumn(key) {
+		const idx = tableColumns.findIndex(col => col.key === key && col.key.startsWith('custom_'));
+		if (idx < 0)
+			return;
+		tableColumns.splice(idx, 1);
+		applyColumnConfig();
+		renderConfiguredColumns();
+		renderAvailableColumns();
+	}
+
 
 	// ============ 库列表管理 ============
 
@@ -780,6 +844,10 @@
 
 	function normalizeHeader(h) {
 		return String(h ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+	}
+
+	function getBomColumnLabel(column) {
+		return column === 'Origin Footprint' ? i18n('原封装') : column;
 	}
 
 	function findColumn(headers, role) {
@@ -1179,8 +1247,14 @@
 			designator: comp.getState_Designator(),
 			primitiveId: comp.getState_PrimitiveId(),
 			component: comp.getState_Component(),
+			name: comp.getState_Name(),
 			footprint: comp.getState_Footprint(),
 			symbol: comp.getState_Symbol(),
+			subPartName: comp.getState_SubPartName(),
+			manufacturer: comp.getState_Manufacturer(),
+			manufacturerId: comp.getState_ManufacturerId(),
+			supplier: comp.getState_Supplier(),
+			supplierId: comp.getState_SupplierId(),
 			otherProperty: comp.getState_OtherProperty(),
 		};
 		return {
@@ -1190,10 +1264,50 @@
 			getState_Designator: () => state.designator,
 			getState_PrimitiveId: () => state.primitiveId,
 			getState_Component: () => state.component,
+			getState_Name: () => state.name,
 			getState_Footprint: () => state.footprint,
 			getState_Symbol: () => state.symbol,
+			getState_SubPartName: () => state.subPartName,
+			getState_Manufacturer: () => state.manufacturer,
+			getState_ManufacturerId: () => state.manufacturerId,
+			getState_Supplier: () => state.supplier,
+			getState_SupplierId: () => state.supplierId,
 			getState_OtherProperty: () => state.otherProperty,
 		};
+	}
+
+	function getSchematicDeviceInfo(component, properties = component.getState_OtherProperty()) {
+		const device = component.getState_Component();
+		const symbol = component.getState_Symbol();
+		const footprint = component.getState_Footprint();
+		return {
+			name: device?.name || '',
+			uuid: device?.uuid || '',
+			libraryUuid: device?.libraryUuid || '',
+			symbolName: symbol?.name || '',
+			symbolUuid: symbol?.uuid || '',
+			symbolLibraryUuid: symbol?.libraryUuid || 'project',
+			symbolSubPartName: component.getState_SubPartName() || '',
+			package: footprint?.name || '',
+			footprintUuid: footprint?.uuid || '',
+			footprintLibraryUuid: footprint?.libraryUuid || 'project',
+			lcsc: properties?.LCSC || properties?.['Supplier Part'] || properties?.['立创编号'] || '',
+			manufacturer: component.getState_Manufacturer() || properties?.Manufacturer || '',
+			mpn: component.getState_ManufacturerId() || '',
+			_schematicInstance: true,
+		};
+	}
+
+	function isSchematicDeviceBound(device) {
+		if (!device.uuid)
+			return false;
+		if (bindDetectMode === 'fp')
+			return !!device.footprintUuid;
+		if (bindDetectMode === 'lcsc')
+			return !!device.lcsc;
+		if (bindDetectMode === 'fp_or_lcsc')
+			return !!(device.footprintUuid || device.lcsc);
+		return true;
 	}
 
 	/**
@@ -1376,9 +1490,9 @@
 			imageUrl: sanitizeImageUrl(d.imageUuid || d.imageUrl || ''),
 			symbolUuid: d.symbol?.uuid || d.symbolUuid || '',
 			symbolName: d.symbol?.name || d.symbolName || '',
-			symbolLibraryUuid: d.symbol?.libraryUuid || d.libraryUuid || '',
+			symbolLibraryUuid: d.symbol?.libraryUuid || d.symbolLibraryUuid || d.libraryUuid || '',
 			footprintUuid: d.footprint?.uuid || d.footprintUuid || '',
-			footprintLibraryUuid: d.footprint?.libraryUuid || d.libraryUuid || '',
+			footprintLibraryUuid: d.footprint?.libraryUuid || d.footprintLibraryUuid || d.libraryUuid || '',
 			uuid: d.uuid || d.targetUuid || '',
 			libraryUuid: d.libraryUuid || d.targetLibraryUuid || '',
 			targetUuid: d.targetUuid || d.uuid || '',
@@ -1386,6 +1500,19 @@
 			supplier: d.supplier || 'LCSC',
 			otherProperty: d.otherProperty || null,
 			_footprintOnly: d._footprintOnly === true,
+		};
+	}
+
+	function normalizeFootprintMatch(footprint, libraryUuid) {
+		return {
+			name: footprint.name,
+			package: footprint.name,
+			footprintUuid: footprint.uuid || '',
+			footprintLibraryUuid: libraryUuid === 'project' ? libraryUuid : footprint.libraryUuid || '',
+			_footprintOnly: true,
+			lcsc: '',
+			manufacturer: '',
+			description: footprint.description || '',
 		};
 	}
 
@@ -1533,105 +1660,114 @@
 	// ============ 渲染图获取 ============
 
 	const renderImageCache = new LruCache(120);
-	let systemLibraryUuid = ''; // 系统库 UUID（懒加载，LCSC 器件符号/封装渲染图所在库）
-
-	/** 获取系统库 UUID（缓存） */
-	async function getSystemLibraryUuid() {
-		if (systemLibraryUuid)
-			return systemLibraryUuid;
-		try {
-			systemLibraryUuid = (await eda.lib_LibrariesList.getSystemLibraryUuid()) || '';
-		}
-		catch (e) {
-			console.warn(PLUGIN_TAG, 'getSystemLibraryUuid failed', e);
-		}
-		return systemLibraryUuid;
-	}
 
 	/** Blob → data URL（浏览器 FileReader） */
 	function blobToDataUrl(blob) {
-		return new Promise((resolve) => {
+		return new Promise((resolve, reject) => {
 			const reader = new FileReader();
 			reader.onload = () => resolve(reader.result);
+			reader.onerror = () => reject(reader.error);
 			reader.readAsDataURL(blob);
 		});
 	}
 
-	/**
-	 * 按 (uuid, 库) 候选组合逐个尝试获取渲染图，命中即返回 data URL。
-	 * 背景：原理图器件 getState_Symbol()/getState_Footprint() 的 uuid 为实例ID，
-	 * libraryUuid 才是可渲染的定义ID；且 LCSC 器件的符号/封装渲染图在系统库。
-	 * 因此对每个实体尝试多个 (uuid, libraryUuid) 组合，兼容搜索器件与已绑定器件。
-	 */
-	async function tryGetRenderImage(type, uuidCandidates, libCandidates) {
-		for (const uuid of uuidCandidates) {
-			if (!uuid)
-				continue;
-			for (const lib of libCandidates) {
-				if (!lib)
-					continue;
-				const cacheKey = `${type}:${uuid}:${lib}`;
-				if (renderImageCache.has(cacheKey))
-					return renderImageCache.get(cacheKey);
-				try {
-					const param = type === 'symbol'
-						? { symbolUuid: uuid, libraryUuid: lib }
-						: { footprintUuid: uuid, libraryUuid: lib };
-					const api = type === 'symbol' ? eda.lib_Symbol : eda.lib_Footprint;
-					const blob = await api.getRenderImage(param);
-					if (blob) {
-						const dataUrl = await blobToDataUrl(blob);
-						renderImageCache.set(cacheKey, dataUrl);
-						return dataUrl;
-					}
-				}
-				catch {
-					// 该组合无效，尝试下一个候选
-				}
-			}
+	async function hasRenderDetails(blob) {
+		const bitmap = await createImageBitmap(blob);
+		try {
+			const canvas = document.createElement('canvas');
+			canvas.width = bitmap.width;
+			canvas.height = bitmap.height;
+			const ctx = canvas.getContext('2d', { willReadFrequently: true });
+			ctx.drawImage(bitmap, 0, 0);
+			return hasVisiblePixels(ctx.getImageData(0, 0, canvas.width, canvas.height).data);
 		}
-		return null;
+		finally {
+			bitmap.close();
+		}
 	}
 
-	/** 短UUID → 可渲染长UUID 缓存 */
-	const renderableUuidCache = {};
-	const deviceAssociationCache = new LruCache(250);
-
-	/**
-	 * 对 Altium 导入器件的短UUID符号/封装，解析库中的可渲染长UUID。
-	 * 通过 lib_Xxx.get(短UUID, "project") 直接获取名字+所在库（非搜索），
-	 * 再 lib_Xxx.search(名字, 所在库) 拿到库中的长UUID正式版本。
-	 * @returns {{ uuid: string, libraryUuid: string } | null} 可渲染的长UUID及库，或 null
-	 */
-	async function resolveRenderableUuid(type, shortUuid) {
-		if (!shortUuid)
-			return null;
-		const cacheKey = `${type}:${shortUuid}`;
-		if (cacheKey in renderableUuidCache)
-			return renderableUuidCache[cacheKey];
+	async function readLibraryRenderImage(type, uuid, libraryUuid, subPartName) {
 		try {
-			const api = type === 'symbol' ? eda.lib_Symbol : eda.lib_Footprint;
-			// 1. 用短UUID通过工程库直接 get（不是搜索），确认存在并拿到名字+所在库
-			const item = await api.get(shortUuid, 'project');
-			if (!item || !item.name || !item.libraryUuid) {
-				renderableUuidCache[cacheKey] = null;
-				return null;
-			}
-			// 2. 在该库里按精确名字搜索，拿到长UUID（库中正式版本，同名同库精确匹配）
-			const results = await api.search(item.name, item.libraryUuid);
-			if (!Array.isArray(results) || !results.length) {
-				renderableUuidCache[cacheKey] = null;
-				return null;
-			}
-			const hit = { uuid: results[0].uuid, libraryUuid: results[0].libraryUuid };
-			renderableUuidCache[cacheKey] = hit;
-			return hit;
+			const blob = type === 'footprint'
+				? await eda.lib_Footprint.getRenderImage({ footprintUuid: uuid, libraryUuid })
+				: await eda.lib_Symbol.getRenderImage({ symbolUuid: uuid, libraryUuid, subPartName: subPartName || undefined });
+			return blob && await hasRenderDetails(blob) ? sanitizeImageUrl(await blobToDataUrl(blob)) : null;
 		}
 		catch {
-			renderableUuidCache[cacheKey] = null;
 			return null;
 		}
 	}
+
+	async function getOriginalFootprintPreview(uuid, projectLibraryUuid) {
+		if (typeof eda.lib_Footprint.getDocumentSource !== 'function')
+			return null;
+		const readSource = async (footprintUuid, libraryUuid) => readFootprintPreviewSource(
+			await eda.lib_Footprint.getDocumentSource(footprintUuid, libraryUuid).catch(() => null),
+		);
+		const project = await readSource(uuid, projectLibraryUuid);
+		const reference = project?.reference;
+		if (!reference || reference.libraryUuid === projectLibraryUuid)
+			return null;
+		const original = await readSource(reference.footprintUuid, reference.libraryUuid);
+		if (original?.signature !== project.signature)
+			return null;
+		return readLibraryRenderImage('footprint', reference.footprintUuid, reference.libraryUuid);
+	}
+
+	/** 按所选库条目的 UUID 和库引用获取预览。 */
+	async function tryGetRenderImage(type, uuid, libraryUuid, subPartName = '') {
+		if (!uuid || !libraryUuid)
+			return null;
+		const isFootprint = type === 'footprint';
+		// “project” 随当前工程变化，用实际工程 ID 区分缓存。
+		const projectUuid = isFootprint || libraryUuid === 'project'
+			? (await eda.dmt_Project.getCurrentProjectInfo().catch(() => null))?.uuid
+			: null;
+		const scope = libraryUuid === 'project' ? projectUuid : libraryUuid;
+		const cacheKey = scope && `${type}:${scope}:${uuid}:${subPartName}`;
+		if (cacheKey && renderImageCache.has(cacheKey))
+			return renderImageCache.get(cacheKey);
+
+		const isProjectFootprint = isFootprint && (libraryUuid === 'project' || libraryUuid === projectUuid);
+		const alternateLibrary = libraryUuid === 'project' ? projectUuid : 'project';
+		const libraries = isProjectFootprint && alternateLibrary ? [libraryUuid, alternateLibrary] : [libraryUuid];
+		for (const library of libraries) {
+			const url = await readLibraryRenderImage(type, uuid, library, subPartName);
+			if (url) {
+				if (cacheKey)
+					renderImageCache.set(cacheKey, url);
+				return url;
+			}
+		}
+		// 工程库返回空图时，重新核对工程封装与原库记录，防止工程修改后继续显示旧图。
+		return isProjectFootprint ? getOriginalFootprintPreview(uuid, projectUuid || libraryUuid) : null;
+	}
+
+	let editorTaskQueue = Promise.resolve();
+
+	/** 依赖当前图页的原理图操作按入队顺序执行。 */
+	function queueEditorTask(task) {
+		const result = editorTaskQueue.then(task);
+		editorTaskQueue = result.catch(() => {});
+		return result;
+	}
+
+	/** 导入的实例可能保留原工程的库 ID，当前工程中仍有相同 UUID 的定义。 */
+	async function getSchematicSymbolImage(uuid, libraryUuid, subPartName) {
+		if (!uuid)
+			return null;
+		if (libraryUuid !== 'project') {
+			const local = await eda.lib_Symbol.get(uuid, 'project').catch(() => null);
+			if (local?.uuid === uuid) {
+				const projectImage = await tryGetRenderImage('symbol', uuid, 'project', subPartName);
+				if (projectImage)
+					return projectImage;
+			}
+		}
+		return tryGetRenderImage('symbol', uuid, libraryUuid, subPartName);
+	}
+
+	const deviceAssociationCache = new LruCache(250);
 
 	/** 从器件库解析正式的符号/封装定义 UUID。实例状态中的 UUID 可能只是短 ID。 */
 	async function resolveDeviceAssociation(device) {
@@ -1642,7 +1778,8 @@
 			return deviceAssociationCache.get(cacheKey);
 		try {
 			const results = await eda.lib_Device.search(device.name, device.libraryUuid || undefined);
-			const exact = (results || []).find(item => item.name === device.name) || results?.[0];
+			const exact = results?.find(item => item.uuid === device.uuid)
+				|| results?.find(item => item.name === device.name) || results?.[0];
 			const association = exact ? normalizeDevice(exact) : null;
 			deviceAssociationCache.set(cacheKey, association);
 			return association;
@@ -1661,130 +1798,120 @@
 			const api = type === 'symbol' ? eda.lib_Symbol : eda.lib_Footprint;
 			const results = await api.search(name, libraryUuid || undefined);
 			const exact = (results || []).find(item => item.name === name) || results?.[0];
-			return exact ? { uuid: exact.uuid, libraryUuid: exact.libraryUuid } : null;
+			return exact ? { uuid: exact.uuid, libraryUuid: exact.libraryUuid, name: exact.name } : null;
 		}
 		catch {
 			return null;
 		}
 	}
 
-	async function isRenderableReferenceAvailable(type, ref) {
-		if (!ref?.uuid || !ref?.libraryUuid)
-			return false;
+	async function resolveSymbolForBinding(originalSymbol, sourceDefinition, projectLibraryUuid) {
+		if (!originalSymbol?.uuid)
+			return null;
+		const symbolLibraryUuid = sourceDefinition?.symbolLibraryUuid || sourceDefinition?.libraryUuid;
+		if (sourceDefinition?.symbolUuid === originalSymbol.uuid && symbolLibraryUuid)
+			return { uuid: originalSymbol.uuid, libraryUuid: symbolLibraryUuid };
+		if (!originalSymbol.name)
+			return null;
+		const symbols = await eda.lib_Symbol.search(originalSymbol.name, projectLibraryUuid);
+		const match = symbols?.find(item => item.uuid === originalSymbol.uuid && item.libraryUuid);
+		return match ? { uuid: match.uuid, libraryUuid: match.libraryUuid } : null;
+	}
+
+	const previewDeviceCache = new LruCache(250);
+
+	/** 预览以库器件 UUID 查出的关联为准，旧版接口回退到同 UUID 的搜索结果。 */
+	async function findPreviewDevice(device) {
+		const uuid = device.uuid || device.targetUuid;
+		if (!uuid || (device._footprintOnly && !device._schematicInstance))
+			return null;
+		const libraryUuid = device._schematicInstance ? 'project' : device.libraryUuid || device.targetLibraryUuid || 'project';
+		const scope = libraryUuid === 'project'
+			? (await eda.dmt_Project.getCurrentProjectInfo().catch(() => null))?.uuid
+			: libraryUuid;
+		const key = scope && `${scope}:${uuid}`;
+		if (key && previewDeviceCache.has(key))
+			return previewDeviceCache.get(key);
+
+		const matches = item => item?.uuid === uuid && (libraryUuid === 'project' || !item.libraryUuid || item.libraryUuid === libraryUuid);
+		let record;
 		try {
-			const api = type === 'symbol' ? eda.lib_Symbol : eda.lib_Footprint;
-			return !!(await api.get(ref.uuid, ref.libraryUuid));
+			record = await eda.lib_Device.get(uuid, libraryUuid);
 		}
 		catch {
-			return false;
+			// 某些客户端的工程库不支持直接查询器件详情。
 		}
+		if (!matches(record)) {
+			if (!device.name)
+				return null;
+			try {
+				const results = await eda.lib_Device.search(device.name, libraryUuid);
+				record = results?.find(matches);
+			}
+			catch {
+				return null;
+			}
+		}
+		if (!matches(record))
+			return null;
+		const definition = normalizeDevice({ ...record, libraryUuid: record.libraryUuid || libraryUuid });
+		if (key)
+			previewDeviceCache.set(key, definition);
+		return definition;
 	}
 
-	async function resolveSymbolForBinding(sourceDefinition, saved, compInfo) {
-		const candidates = [
-			sourceDefinition?.symbolUuid
-				? { uuid: sourceDefinition.symbolUuid, libraryUuid: sourceDefinition.symbolLibraryUuid || sourceDefinition.libraryUuid, name: sourceDefinition.symbolName || '' }
-				: null,
-			saved.originalSymbol,
-		].filter(Boolean);
-		for (const candidate of candidates) {
-			const ref = { uuid: candidate.uuid, libraryUuid: candidate.libraryUuid };
-			if (await isRenderableReferenceAvailable('symbol', ref))
-				return ref;
-			const byUuid = await resolveRenderableUuid('symbol', candidate.uuid);
-			if (byUuid && await isRenderableReferenceAvailable('symbol', byUuid))
-				return byUuid;
-			const byName = await resolveRenderableByName('symbol', candidate.name, candidate.libraryUuid || compInfo.libraryUuid);
-			if (byName && await isRenderableReferenceAvailable('symbol', byName))
-				return byName;
-		}
-		return null;
-	}
-
-	/**
-	 * 获取器件的符号渲染图和封装渲染图
-	 * 分三层递进：
-	 *   1. 直接候选（短UUID × 各库）—— LCSC 标准器件命中
-	 *   2. 短UUID解析（get确认存在 + search取长UUID）—— Altium 导入器件命中
-	 * 返回 { symbolUrl, footprintUrl }
-	 */
-	async function fetchRenderImages(device) {
+	async function fetchRenderImages(device, bindingContext) {
 		if (!device)
 			return {};
-		const association = await resolveDeviceAssociation(device);
-		const hasSym = device.symbolUuid || association?.symbolUuid;
-		const hasFp = device.footprintUuid || association?.footprintUuid;
-		if (!hasSym && !hasFp)
-			return {};
-
-		const sysLib = await getSystemLibraryUuid();
-		const dedupe = (arr) => {
-			const out = [];
-			for (const v of arr) {
-				if (v && !out.includes(v))
-					out.push(v);
+		const symbolLibrary = device.symbolLibraryUuid || device.libraryUuid || 'project';
+		const definitionRequest = findPreviewDevice(device);
+		const [initialSymbol, definition] = await Promise.all([
+			device._schematicInstance
+				? getSchematicSymbolImage(device.symbolUuid, symbolLibrary, device.symbolSubPartName)
+				: tryGetRenderImage('symbol', device.symbolUuid, symbolLibrary, device.symbolSubPartName),
+			definitionRequest,
+		]);
+		// 原理图实例可以覆盖库器件的封装，保留实例上的实际关联。
+		const instanceFootprintUuid = device.footprintUuid ?? definition?.footprintUuid;
+		const linkedFootprint = device._schematicInstance
+			? (instanceFootprintUuid && { uuid: instanceFootprintUuid, libraryUuid: 'project', name: device.package })
+			: getLinkedFootprint(definition) || getLinkedFootprint(device);
+		let bindingFootprint = null;
+		if (!linkedFootprint && bindingContext) {
+			const { keepFootprint, keepSymbol, instance, originalFootprintName } = bindingContext;
+			if (keepFootprint) {
+				const currentFootprint = getLinkedFootprint(instance);
+				bindingFootprint = keepSymbol && currentFootprint
+					? { ...currentFootprint, libraryUuid: 'project' }
+					: await findRetainedBindingFootprint(instance, currentFootprint).catch(() => null);
 			}
-			return out;
-		};
-
-		const result = {};
-
-		// 优先使用器件库返回的正式定义 UUID，再回退到原理图实例状态。
-		if (hasSym) {
-			const symUuids = dedupe([association?.symbolUuid, device.symbolUuid]);
-			const symLibs = dedupe([association?.symbolLibraryUuid, device.symbolLibraryUuid, device.libraryUuid, sysLib]);
-			let url = await tryGetRenderImage('symbol', symUuids, symLibs);
-			// 短UUID直接渲染失败时，解析库中的可渲染长UUID（Altium 导入器件）
-			if (!url) {
-				const resolved = await resolveRenderableUuid('symbol', device.symbolUuid || device.symbolLibraryUuid);
-				if (resolved)
-					url = await tryGetRenderImage('symbol', [resolved.uuid], [resolved.libraryUuid]);
+			else {
+				bindingFootprint = await findBindingFootprint(device, definition, originalFootprintName).catch(() => null);
 			}
-			if (!url) {
-				const resolved = await resolveRenderableByName('symbol', device.symbolName, device.symbolLibraryUuid || device.libraryUuid);
-				if (resolved)
-					url = await tryGetRenderImage('symbol', [resolved.uuid], [resolved.libraryUuid]);
-			}
-			if (url)
-				result.symbolUrl = url;
 		}
-
-		// 封装：同上
-		if (hasFp) {
-			const fpUuids = dedupe([association?.footprintUuid, device.footprintUuid]);
-			const fpLibs = dedupe([association?.footprintLibraryUuid, device.footprintLibraryUuid, device.libraryUuid, sysLib]);
-			let url = await tryGetRenderImage('footprint', fpUuids, fpLibs);
-			// 短UUID直接渲染失败时，解析库中的可渲染长UUID（Altium 导入器件）
-			if (!url) {
-				const resolved = await resolveRenderableUuid('footprint', device.footprintUuid || device.footprintLibraryUuid);
-				if (resolved)
-					url = await tryGetRenderImage('footprint', [resolved.uuid], [resolved.libraryUuid]);
-			}
-			if (!url) {
-				const resolved = await resolveRenderableByName('footprint', device.package, device.footprintLibraryUuid || device.libraryUuid);
-				if (resolved)
-					url = await tryGetRenderImage('footprint', [resolved.uuid], [resolved.libraryUuid]);
-			}
-			if (url)
-				result.footprintUrl = url;
-		}
-
-		return result;
+		const footprint = linkedFootprint || bindingFootprint;
+		const hasNewSymbol = !device._schematicInstance && definition?.symbolUuid
+			&& (definition.symbolUuid !== device.symbolUuid || definition.symbolLibraryUuid !== symbolLibrary);
+		const [symbolUrl, footprintUrl] = await Promise.all([
+			!initialSymbol && hasNewSymbol ? tryGetRenderImage('symbol', definition.symbolUuid, definition.symbolLibraryUuid) : initialSymbol,
+			tryGetRenderImage('footprint', footprint?.uuid, footprint?.libraryUuid || 'project'),
+		]);
+		return { symbolUrl, footprintUrl, footprintUuid: footprint?.uuid || '', footprintName: footprint?.name, bindingFootprint };
 	}
 
 	/**
 	 * 搜索立创器件库
 	 */
-	async function searchDevice(keyword) {
+	async function searchDevice(keyword, libraryUuid = selectedLibraryUuid) {
 		if (!keyword || !keyword.trim())
 			return [];
 		const kw = keyword.trim();
 		loadLibraryList().catch(() => {});
-		const cacheKey = `${matchTarget}:${selectedLibraryUuid}:${kw}`;
+		const cacheKey = `${matchTarget}:${libraryUuid}:${kw}`;
 		if (searchCache.has(cacheKey))
 			return searchCache.get(cacheKey);
 
-		const libUuid = selectedLibraryUuid || undefined;
+		const libUuid = libraryUuid || undefined;
 		try {
 			let results;
 			if (matchTarget === 'symbol') {
@@ -1798,20 +1925,14 @@
 			}
 			const safe = (results || []).map((item) => {
 				if (matchTarget === 'footprint') {
-					return normalizeDevice({
-						...item,
-						uuid: '',
-						libraryUuid: '',
-						footprint: { uuid: item.uuid || '', libraryUuid: item.libraryUuid || '', name: item.name || '' },
-						_footprintOnly: true,
-					});
+					return normalizeFootprintMatch(item, libUuid);
 				}
 				if (matchTarget === 'symbol') {
 					return normalizeDevice({
 						...item,
 						uuid: '',
 						libraryUuid: '',
-						symbol: { uuid: item.uuid || '', libraryUuid: item.libraryUuid || '', name: item.name || '' },
+						symbol: { uuid: item.uuid || '', libraryUuid: libUuid === 'project' ? libUuid : item.libraryUuid || '', name: item.name || '' },
 					});
 				}
 				return normalizeDevice(item);
@@ -1969,7 +2090,7 @@
 							<label style="font-size:12px;color:var(--text-muted);display:block;margin-bottom:4px;">${i18n('封装列（从 BOM 中选择封装对应的列）')}</label>
 							<select id="footprintColumnSelect" style="width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:6px;font-size:13px;background:var(--bg);">
 								<option value="">${i18n('-- 自动检测 --')}</option>
-								${bomColumns.map(col => `<option value="${col}" ${footprintColumn === col ? 'selected' : ''}>${col}</option>`).join('')}
+								${bomColumns.map(col => `<option value="${escapeAttr(col)}" ${footprintColumn === col ? 'selected' : ''}>${escapeHtml(getBomColumnLabel(col))}</option>`).join('')}
 							</select>
 						</div>
 						<p style="font-size:11px;color:var(--text-muted);margin:0;">${i18n('开启后，标准匹配用封装列的值搜索封装库；AI 匹配会让 AI 推断封装名称后搜索。')}</p>
@@ -2035,49 +2156,22 @@
 	/** 重新检测所有器件的绑定状态（根据 bindDetectMode） */
 	async function reDetectBindStatus() {
 		try {
-			const comps = await getSchematicComponents(true);
+			const comps = await queueEditorTask(() => getSchematicComponents(true));
 			if (!comps)
 				return;
 			for (const comp of comps) {
 				const designator = comp.getState_Designator();
 				if (!designator)
 					continue;
-				const ci = comp.getState_Component();
-				const fp = comp.getState_Footprint();
-				const sym = comp.getState_Symbol();
-				const other = comp.getState_OtherProperty();
 				const primitiveId = comp.getState_PrimitiveId();
 				const instanceKey = makeInstanceKey(comp.documentUuid || primitiveIdToDocumentUuid[primitiveId], primitiveId);
-				const hasDevice = !!ci?.uuid;
-				const hasEasyedaFp = !!fp?.uuid;
-				const hasLcsc = !!(other?.LCSC || other?.['Supplier Part'] || other?.['立创编号']);
-				let isBound = false;
-				if (bindDetectMode === 'fp')
-					isBound = hasDevice && hasEasyedaFp;
-				else if (bindDetectMode === 'lcsc')
-					isBound = hasDevice && hasLcsc;
-				else if (bindDetectMode === 'fp_or_lcsc')
-					isBound = hasDevice && (hasEasyedaFp || hasLcsc);
-				else isBound = hasDevice;
-
-				if (isBound) {
-					const existing = bindStatus[instanceKey]?.deviceInfo || {};
+				const deviceInfo = getSchematicDeviceInfo(comp);
+				schematicDevices.set(instanceKey, deviceInfo);
+				if (isSchematicDeviceBound(deviceInfo)) {
 					bindStatus[instanceKey] = {
-						bound: true,
 						...bindStatus[instanceKey],
-						deviceInfo: {
-							name: ci?.name || existing.name || '',
-							symbolName: sym?.name || existing.symbolName || '',
-							package: fp?.name || other?.['Origin Footprint'] || existing.package || '',
-							lcsc: other?.LCSC || other?.['Supplier Part'] || existing.lcsc || '',
-							manufacturer: other?.Manufacturer || existing.manufacturer || '',
-							libraryUuid: ci?.libraryUuid || existing.libraryUuid || '',
-							uuid: ci?.uuid || existing.uuid || '',
-							symbolUuid: sym?.uuid || existing.symbolUuid || '',
-							symbolLibraryUuid: sym?.libraryUuid || existing.symbolLibraryUuid || '',
-							footprintUuid: fp?.uuid || existing.footprintUuid || '',
-							footprintLibraryUuid: fp?.libraryUuid || existing.footprintLibraryUuid || '',
-						},
+						bound: true,
+						deviceInfo: { ...bindStatus[instanceKey]?.deviceInfo, ...deviceInfo },
 					};
 				}
 				else if (bindStatus[instanceKey]?.bound) {
@@ -2615,10 +2709,15 @@
 		if (!info?.name)
 			return null;
 		try {
-			const results = await eda.lib_Device.search(info.name, info.libraryUuid || 'project');
-			const hit = (results || []).find(item => item.uuid === info.uuid)
-				|| (results || []).find(item => item.name === info.name)
-				|| results?.[0];
+			const projectLibrary = await eda.lib_LibrariesList.getProjectLibraryUuid();
+			const scopedLibraries = new Set([projectLibrary, info.libraryUuid].filter(Boolean));
+			let hit;
+			for (const library of scopedLibraries) {
+				const results = await eda.lib_Device.search(info.name, library);
+				hit = info.uuid ? results?.find(item => item.uuid === info.uuid) : results?.find(item => item.name === info.name);
+				if (hit)
+					break;
+			}
 			return hit ? normalizeDevice(hit) : null;
 		}
 		catch (err) {
@@ -2628,35 +2727,49 @@
 	}
 
 	const bindingVariantCache = new LruCache(100);
+	const projectFootprintCache = new LruCache(100);
 
-	async function replaceComponentFootprintInSource(primitiveId, footprint) {
-		if (!primitiveId || !footprint?.uuid)
-			return false;
-		const source = await eda.sys_FileManager.getDocumentSource();
-		if (!source)
-			return false;
-		const lines = String(source).split('|\n');
-		let changed = false;
-		const next = lines.map((line) => {
-			if (!line.includes('"key":"Footprint"') || !line.includes(`"parentId":"${primitiveId}"`))
-				return line;
-			const parts = line.split('||');
-			if (parts.length < 2)
-				return line;
-			try {
-				const body = JSON.parse(parts[1]);
-				body.value = footprint.uuid;
-				changed = true;
-				return `${parts[0]}||${JSON.stringify(body)}`;
+	function getLinkedFootprint(device) {
+		if (device?.footprintUuid) {
+			return {
+				uuid: device.footprintUuid,
+				libraryUuid: device.footprintLibraryUuid || device.libraryUuid,
+				name: device.package,
+			};
+		}
+		return null;
+	}
+
+	async function findRetainedBindingFootprint(componentInfo, currentFootprint) {
+		const definition = await resolveDeviceDefinition(componentInfo);
+		return getLinkedFootprint(definition)
+			|| await resolveRenderableByName('footprint', currentFootprint?.name, currentFootprint?.libraryUuid || componentInfo?.libraryUuid);
+	}
+
+	async function findBindingFootprint(deviceInfo, targetDefinition, originalFootprintName) {
+		const linked = getLinkedFootprint(deviceInfo) || getLinkedFootprint(targetDefinition);
+		if (linked)
+			return linked;
+
+		const names = new Set([deviceInfo.package || targetDefinition?.package, originalFootprintName, deviceInfo.name]
+			.map(name => String(name ?? '').trim()).filter(Boolean));
+		const projectLibraryUuid = await eda.lib_LibrariesList.getProjectLibraryUuid();
+		const scopes = projectLibraryUuid ? [projectLibraryUuid, undefined] : [undefined];
+		for (const name of names) {
+			for (const scope of scopes) {
+				const results = await eda.lib_Footprint.search(name, scope);
+				const exact = new Map(results?.filter(item => item.uuid && item.name?.trim().toLowerCase() === name.toLowerCase())
+					.map(item => [item.uuid, item]));
+				if (exact.size > 1)
+					return null;
+				const [match] = exact.values();
+				if (match) {
+					const project = scope ? await eda.dmt_Project.getCurrentProjectInfo() : null;
+					return { uuid: match.uuid, libraryUuid: project?.uuid || match.libraryUuid, name: match.name };
+				}
 			}
-			catch (err) {
-				console.warn(PLUGIN_TAG, 'parse footprint source attr failed:', err);
-				return line;
-			}
-		}).join('|\n');
-		if (!changed)
-			return false;
-		return await eda.sys_FileManager.setDocumentSource(next);
+		}
+		return null;
 	}
 
 	async function getBindingVariantLibraryUuids() {
@@ -2676,14 +2789,15 @@
 		return [...new Set(candidates.filter(Boolean))];
 	}
 
-	async function getOrCreateBindingVariant(deviceInfo, symbol, footprint) {
+	async function getOrCreateBindingVariant(deviceInfo, symbol, footprint, projectLibraryUuid) {
 		if (!symbol)
 			return null;
-		const targetLibraryUuids = await getBindingVariantLibraryUuids();
+		const targetLibraryUuids = projectLibraryUuid ? [projectLibraryUuid] : await getBindingVariantLibraryUuids();
 		if (!targetLibraryUuids.length)
 			return null;
 		const associationKey = `ref-v2|${symbol.libraryUuid}:${symbol.uuid}|${footprint?.libraryUuid || ''}:${footprint?.uuid || ''}`;
-		const variantKey = `${targetLibraryUuids.join(',')}|${associationKey}`;
+		const projectUuid = (await eda.dmt_Project.getCurrentProjectInfo())?.uuid || '';
+		const variantKey = `${projectUuid}|${targetLibraryUuids.join(',')}|${associationKey}`;
 		if (bindingVariantCache.has(variantKey))
 			return bindingVariantCache.get(variantKey);
 		const variantBaseName = String(deviceInfo.name || 'Device').slice(0, 42);
@@ -2700,10 +2814,12 @@
 		};
 		for (const targetLibraryUuid of targetLibraryUuids) {
 			const variantName = `BOM_${variantBaseName}_${stableHash(`${targetLibraryUuid}|${associationKey}`)}`;
+			let definition;
 			let uuid;
 			try {
 				const existing = await eda.lib_Device.search(variantName, targetLibraryUuid);
-				uuid = (existing || []).find(item => item.name === variantName)?.uuid;
+				definition = existing?.find(item => item.name === variantName);
+				uuid = definition?.uuid;
 			}
 			catch (err) {
 				console.warn(PLUGIN_TAG, 'search binding variant failed:', { targetLibraryUuid, error: err?.message || String(err) });
@@ -2724,12 +2840,117 @@
 				}
 			}
 			if (uuid) {
-				const reference = { uuid, libraryUuid: targetLibraryUuid };
+				if (projectLibraryUuid && !definition) {
+					const variants = await eda.lib_Device.search(variantName, targetLibraryUuid);
+					definition = variants?.find(item => item.uuid === uuid);
+				}
+				const reference = {
+					uuid,
+					libraryUuid: definition?.libraryUuid || targetLibraryUuid,
+					symbolUuid: definition?.symbol?.uuid || definition?.symbolUuid,
+					footprintUuid: definition?.footprint?.uuid || definition?.footprintUuid,
+				};
+				if (projectLibraryUuid && !reference.footprintUuid)
+					return null;
 				bindingVariantCache.set(variantKey, reference);
 				return reference;
 			}
 		}
 		return null;
+	}
+
+	async function resolveProjectFootprint(footprint, deviceInfo, originalDevice, originalSymbol) {
+		const projectLibraryUuid = await eda.lib_LibrariesList.getProjectLibraryUuid();
+		const project = await eda.dmt_Project.getCurrentProjectInfo();
+		if (!projectLibraryUuid || !project?.uuid)
+			return null;
+		if (footprint.libraryUuid === projectLibraryUuid || footprint.libraryUuid === project.uuid)
+			return { uuid: footprint.uuid };
+
+		const key = `${project.uuid}:${footprint.libraryUuid}:${footprint.uuid}`;
+		const cached = projectFootprintCache.get(key);
+		if (cached)
+			return { uuid: cached, key };
+		const definition = await resolveDeviceDefinition(originalDevice);
+		const symbol = await resolveSymbolForBinding(originalSymbol, definition, projectLibraryUuid);
+		if (!symbol)
+			return null;
+		const variant = await getOrCreateBindingVariant(deviceInfo, symbol, footprint, projectLibraryUuid);
+		if (!variant?.footprintUuid)
+			return null;
+		projectFootprintCache.set(key, variant.footprintUuid);
+		return { uuid: variant.footprintUuid, key };
+	}
+
+	function getSavedComponentProperties(saved) {
+		const cleared = Object.fromEntries((saved.addedProperties || []).map(key => [key, '']));
+		return {
+			manufacturer: trimPropertyValue(saved.manufacturer) || null,
+			manufacturerId: trimPropertyValue(saved.manufacturerId) || null,
+			supplier: trimPropertyValue(saved.supplier) || null,
+			supplierId: trimPropertyValue(saved.supplierId) || null,
+			otherProperty: { ...cleared, ...sanitizeOtherProperty(saved.otherProperty) },
+		};
+	}
+
+	async function restoreComponentInPlace(primitiveId, saved) {
+		const params = getSavedComponentProperties(saved);
+		if (saved.footprintChanged)
+			params.otherProperty.Footprint = saved.originalFootprint?.uuid || '';
+		if (saved.symbolChanged) {
+			params.otherProperty.Device = saved.deviceUuid || '';
+			params.otherProperty.Symbol = saved.originalSymbol?.uuid || '';
+		}
+		const restored = await eda.sch_PrimitiveComponent.modify(primitiveId, params);
+		if (restored && saved.symbolChanged)
+			await restoreNoConnectedPins(primitiveId, saved.noConnectedPins);
+		return restored;
+	}
+
+	async function bindProjectVariantInPlace(primitiveId, device, symbol, footprint, saved, modifyParams) {
+		const projectLibraryUuid = await eda.lib_LibrariesList.getProjectLibraryUuid();
+		const variant = projectLibraryUuid && await getOrCreateBindingVariant(device, symbol, footprint, projectLibraryUuid);
+		if (!variant?.symbolUuid || !variant?.footprintUuid) {
+			showToast(i18n('目标器件信息不完整或无可用库权限'), 'error');
+			return false;
+		}
+		const wires = await eda.sch_PrimitiveWire.getAll();
+		const wirePoints = (wires || []).flatMap(wire => collectWirePoints(wire?.getState_Line?.()));
+		const oldPins = await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(primitiveId);
+		const wiredPins = (oldPins || []).map(getPinIdentity).filter(pin => hasWireAtPoint(wirePoints, pin.x, pin.y));
+		saved.symbolChanged = true;
+		saved.footprintChanged = true;
+		const modified = await eda.sch_PrimitiveComponent.modify(primitiveId, {
+			...modifyParams,
+			otherProperty: { ...modifyParams.otherProperty, Device: variant.uuid, Symbol: variant.symbolUuid, Footprint: variant.footprintUuid },
+		});
+		if (!modified)
+			return false;
+		let current;
+		let newPins;
+		try {
+			current = await eda.sch_PrimitiveComponent.get(primitiveId);
+			newPins = await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(primitiveId);
+		}
+		catch (err) {
+			await restoreComponentInPlace(primitiveId, saved);
+			throw err;
+		}
+		const currentFootprint = current?.getState_Footprint();
+		const layout = (newPins || []).map(getPinIdentity);
+		const keepsWiring = wiredPins.every(pin => layout.some(next => pin.pinNumber === next.pinNumber && hasWireAtPoint([next], pin.x, pin.y)));
+		const matchesVariant = current?.getState_Component()?.uuid === variant.uuid
+			&& current?.getState_Symbol()?.uuid === variant.symbolUuid
+			&& currentFootprint?.uuid === variant.footprintUuid && currentFootprint.name;
+		if (!matchesVariant || !keepsWiring) {
+			if (!await restoreComponentInPlace(primitiveId, saved))
+				console.error(PLUGIN_TAG, 'Could not restore the original component:', primitiveId);
+			showToast(i18n(keepsWiring ? '重建器件失败' : '目标符号的已接线引脚编号或位置不同'), 'error');
+			return false;
+		}
+		await restoreNoConnectedPins(primitiveId, saved.noConnectedPins);
+		saved.modifiedInPlace = true;
+		return { saved, newPrimitiveId: primitiveId, deviceInfo: getSchematicDeviceInfo(current) };
 	}
 
 	async function restoreSavedComponent(saved, deferIdentity = false) {
@@ -2759,13 +2980,7 @@
 			await eda.sch_PrimitiveComponent.delete(restoredPrimitiveId);
 			return null;
 		}
-		const params = {
-			manufacturer: trimPropertyValue(saved.manufacturer) || null,
-			manufacturerId: trimPropertyValue(saved.manufacturerId) || null,
-			supplier: trimPropertyValue(saved.supplier) || null,
-			supplierId: trimPropertyValue(saved.supplierId) || null,
-			otherProperty: sanitizeOtherProperty(saved.otherProperty),
-		};
+		const params = getSavedComponentProperties(saved);
 		if (!deferIdentity) {
 			params.designator = saved.designator || null;
 			params.name = saved.name || null;
@@ -2811,17 +3026,17 @@
 				supplierId: comp.getState_SupplierId(),
 				otherProperty: comp.getState_OtherProperty(),
 				subPartName: comp.getState_SubPartName() || '',
-				libraryUuid: compInfo.libraryUuid,
-				deviceUuid: compInfo.uuid,
-				deviceName: compInfo.name || '',
+				libraryUuid: compInfo?.libraryUuid,
+				deviceUuid: compInfo?.uuid,
+				deviceName: compInfo?.name || '',
 				originalSymbol: symInfo ? { uuid: symInfo.uuid, libraryUuid: symInfo.libraryUuid, name: symInfo.name || '' } : null,
 				originalFootprint: fpInfo ? { uuid: fpInfo.uuid, libraryUuid: fpInfo.libraryUuid, name: fpInfo.name || '' } : null,
 			};
 			saved.noConnectedPins = await getNoConnectedPinState(primitiveId);
 
-			const keepSymbol = bindOptions.keepSymbol;
-			const keepFootprint = bindOptions.keepFootprint;
-			const strictKeepSymbol = keepSymbol || options.strictKeepSymbol === true || deviceInfo._footprintOnly === true;
+			const footprintOnly = options.footprintOnly === true || deviceInfo._footprintOnly === true;
+			const keepSymbol = bindOptions.keepSymbol || footprintOnly;
+			const keepFootprint = bindOptions.keepFootprint && !footprintOnly;
 
 			// 合并 otherProperty（元数据总是更新）
 			const mergedOther = { ...(saved.otherProperty || {}) };
@@ -2838,6 +3053,7 @@
 			if (deviceInfo.description)
 				mergedOther.Description = deviceInfo.description;
 			const cleanOther = sanitizeOtherProperty(mergedOther);
+			saved.addedProperties = Object.keys(cleanOther).filter(key => !Object.hasOwn(saved.otherProperty || {}, key));
 
 			const modifyParams = {
 				manufacturer: trimPropertyValue(deviceInfo.manufacturer || saved.manufacturer) || null,
@@ -2854,61 +3070,66 @@
 
 			// 场景 A：符号和封装都保留 → 仅更新元数据，不重建器件
 			if (keepSymbol && keepFootprint) {
-				await eda.sch_PrimitiveComponent.modify(primitiveId, modifyParams);
-				return { saved, newPrimitiveId: primitiveId };
+				const modified = await eda.sch_PrimitiveComponent.modify(primitiveId, modifyParams);
+				saved.modifiedInPlace = true;
+				return modified ? { saved, newPrimitiveId: primitiveId, deviceInfo: getSchematicDeviceInfo(modified) } : false;
 			}
 
 			// 解析原器件和目标器件的正式定义。实例中的短 UUID 不能直接用于创建或渲染。
-			const sourceDefinition = await resolveDeviceDefinition(compInfo);
 			const directTargetDefinition = getDeviceCreateReference(deviceInfo);
-			const targetDefinition = (strictKeepSymbol ? sourceDefinition : await resolveDeviceAssociation(deviceInfo))
-				|| (directTargetDefinition ? { ...deviceInfo, ...directTargetDefinition } : null);
+			const association = !footprintOnly && await resolveDeviceAssociation(deviceInfo);
+			const targetDefinition = association && (!directTargetDefinition || association.uuid === directTargetDefinition.uuid)
+				? association
+				: directTargetDefinition && { ...deviceInfo, ...directTargetDefinition };
 			let targetFootprint = null;
 			if (keepFootprint) {
-				if (sourceDefinition?.footprintUuid)
-					targetFootprint = { uuid: sourceDefinition.footprintUuid, libraryUuid: sourceDefinition.footprintLibraryUuid || sourceDefinition.libraryUuid };
-				else if (saved.originalFootprint?.name)
-					targetFootprint = await resolveRenderableByName('footprint', saved.originalFootprint.name, saved.originalFootprint.libraryUuid || compInfo.libraryUuid);
+				targetFootprint = await findRetainedBindingFootprint(compInfo, saved.originalFootprint);
 			}
 			else {
-				if (targetDefinition?.footprintUuid) {
-					targetFootprint = { uuid: targetDefinition.footprintUuid, libraryUuid: targetDefinition.footprintLibraryUuid || targetDefinition.libraryUuid };
-				}
-				else if (deviceInfo.package || deviceInfo.name) {
-					try {
-						const fpSearch = await eda.lib_Footprint.search(deviceInfo.package || deviceInfo.name);
-						if (fpSearch[0])
-							targetFootprint = { uuid: fpSearch[0].uuid, libraryUuid: fpSearch[0].libraryUuid };
-					}
-					catch (e) {
-						console.error(PLUGIN_TAG, 'lib_Footprint.search failed', e);
-					}
-				}
+				targetFootprint = await findBindingFootprint(deviceInfo, targetDefinition, saved.otherProperty?.['Origin Footprint']);
 				if (!targetFootprint) {
 					showToast(i18n('未找到目标封装'), 'error');
 					return false;
 				}
 			}
 
-			if (keepSymbol && !keepFootprint) {
-				const replaced = await replaceComponentFootprintInSource(primitiveId, targetFootprint);
-				if (!replaced) {
-					showToast(i18n('重建器件失败'), 'error');
+			if (keepSymbol) {
+				const local = fpInfo?.uuid === targetFootprint.uuid && fpInfo.name
+					? { uuid: fpInfo.uuid }
+					: await resolveProjectFootprint(targetFootprint, deviceInfo, compInfo, saved.originalSymbol);
+				if (!local) {
+					showToast(i18n('未找到目标封装'), 'error');
 					return false;
 				}
-				await eda.sch_PrimitiveComponent.modify(primitiveId, modifyParams);
-				return { saved, newPrimitiveId: primitiveId };
+				saved.footprintChanged = fpInfo?.uuid !== local.uuid || !fpInfo?.name;
+				if (saved.footprintChanged)
+					modifyParams.otherProperty.Footprint = local.uuid;
+				const modified = await eda.sch_PrimitiveComponent.modify(primitiveId, modifyParams);
+				if (!modified)
+					return false;
+				let current = modified;
+				if (saved.footprintChanged) {
+					current = await eda.sch_PrimitiveComponent.get(primitiveId);
+					const actual = current?.getState_Footprint();
+					if (actual?.uuid !== local.uuid || !actual.name) {
+						if (local.key)
+							projectFootprintCache.delete(local.key);
+						if (!await restoreComponentInPlace(primitiveId, saved))
+							console.error(PLUGIN_TAG, 'Could not restore the original footprint:', primitiveId);
+						showToast(i18n('未找到目标封装'), 'error');
+						return false;
+					}
+				}
+				saved.modifiedInPlace = true;
+				return { saved, newPrimitiveId: primitiveId, deviceInfo: getSchematicDeviceInfo(current) };
 			}
 
 			let targetSymbol = null;
-			if (keepSymbol) {
-				targetSymbol = await resolveSymbolForBinding(sourceDefinition, saved, compInfo);
-			}
-			else if (!keepSymbol && targetDefinition?.symbolUuid) {
+			if (targetDefinition?.symbolUuid) {
 				targetSymbol = { uuid: targetDefinition.symbolUuid, libraryUuid: targetDefinition.symbolLibraryUuid || targetDefinition.libraryUuid };
 			}
 			if (!targetSymbol && saved.originalSymbol?.name) {
-				targetSymbol = await resolveRenderableByName('symbol', saved.originalSymbol.name, saved.originalSymbol.libraryUuid || compInfo.libraryUuid);
+				targetSymbol = await resolveRenderableByName('symbol', saved.originalSymbol.name, saved.originalSymbol.libraryUuid || compInfo?.libraryUuid);
 			}
 			if (!targetSymbol) {
 				showToast(i18n('未找到目标符号'), 'error');
@@ -2917,19 +3138,20 @@
 
 			let createDefinition;
 			const targetCreateReference = getDeviceCreateReference(targetDefinition);
-			if (!keepSymbol && !keepFootprint && targetCreateReference) {
+			const targetAlreadyHasFootprint = targetDefinition?.footprintUuid && targetDefinition.footprintUuid === targetFootprint?.uuid;
+			if (!keepFootprint && !targetAlreadyHasFootprint)
+				return await bindProjectVariantInPlace(primitiveId, deviceInfo, targetSymbol, targetFootprint, saved, modifyParams);
+			if (!keepFootprint && targetCreateReference) {
 				createDefinition = targetCreateReference;
 			}
 			else {
-				createDefinition = await getOrCreateBindingVariant({ ...deviceInfo, ...(targetDefinition || {}) }, targetSymbol, targetFootprint);
-				if (!createDefinition && !strictKeepSymbol && targetCreateReference) {
-					createDefinition = targetCreateReference;
+				const variant = await getOrCreateBindingVariant({ ...deviceInfo, ...(targetDefinition || {}) }, targetSymbol, targetFootprint);
+				createDefinition = getDeviceCreateReference(variant);
+				if (!createDefinition && keepFootprint && targetCreateReference) {
 					// 工程库无创建符号权限时，仍使用目标器件完成绑定；此时不能保证保留原符号。
 					createDefinition = targetCreateReference;
 					showToast(i18n('工程库无创建权限，已使用目标器件符号'), 'info');
 				}
-				if (!createDefinition && strictKeepSymbol)
-					showToast(i18n('仅绑定封装需要工程库创建权限，已取消操作'), 'error');
 			}
 			if (!createDefinition) {
 				console.error(PLUGIN_TAG, 'No usable target device definition:', {
@@ -2945,16 +3167,23 @@
 			// 两阶段替换：先创建并验证新器件，确认成功后才删除旧器件。
 			// 创建前移除旧器件上的非连接标识，避免新符号/原导线重叠时触发 EasyEDA 连线冲突。
 			await clearNoConnectedPins(primitiveId);
-			const created = await eda.sch_PrimitiveComponent.create(
-				createDefinition,
-				saved.x,
-				saved.y,
-				saved.subPartName,
-				saved.rotation,
-				saved.mirror,
-				saved.addIntoBom,
-				saved.addIntoPcb,
-			);
+			let created;
+			try {
+				created = await eda.sch_PrimitiveComponent.create(
+					createDefinition,
+					saved.x,
+					saved.y,
+					saved.subPartName,
+					saved.rotation,
+					saved.mirror,
+					saved.addIntoBom,
+					saved.addIntoPcb,
+				);
+			}
+			catch (err) {
+				await restoreNoConnectedPins(primitiveId, saved.noConnectedPins);
+				throw err;
+			}
 			if (!created) {
 				await restoreNoConnectedPins(primitiveId, saved.noConnectedPins);
 				showToast(i18n('重建器件失败'), 'error');
@@ -2969,7 +3198,7 @@
 			}
 			const createdSymbol = created.getState_Symbol();
 			const createdFootprint = created.getState_Footprint();
-			if (!createdSymbol || (targetFootprint && !createdFootprint)) {
+			if (!createdSymbol || (targetFootprint && !createdFootprint?.uuid)) {
 				await eda.sch_PrimitiveComponent.delete(createdPrimitiveId);
 				await restoreNoConnectedPins(primitiveId, saved.noConnectedPins);
 				showToast(i18n('重建器件失败'), 'error');
@@ -2980,7 +3209,15 @@
 			delete temporaryParams.designator;
 			delete temporaryParams.name;
 			delete temporaryParams.uniqueId;
-			await eda.sch_PrimitiveComponent.modify(createdPrimitiveId, temporaryParams);
+			const prepared = await eda.sch_PrimitiveComponent.modify(createdPrimitiveId, temporaryParams).catch((err) => {
+				console.error(PLUGIN_TAG, 'Preparing replacement component failed:', createdPrimitiveId, err);
+				return undefined;
+			});
+			if (!prepared) {
+				await eda.sch_PrimitiveComponent.delete(createdPrimitiveId);
+				await restoreNoConnectedPins(primitiveId, saved.noConnectedPins);
+				return false;
+			}
 			const deleted = await eda.sch_PrimitiveComponent.delete(primitiveId);
 			if (!deleted) {
 				await eda.sch_PrimitiveComponent.delete(createdPrimitiveId);
@@ -2999,7 +3236,7 @@
 			}
 			if (primitiveIdToDocumentUuid[primitiveId])
 				primitiveIdToDocumentUuid[createdPrimitiveId] = primitiveIdToDocumentUuid[primitiveId];
-			return { saved, newPrimitiveId: createdPrimitiveId };
+			return { saved, newPrimitiveId: createdPrimitiveId, deviceInfo: getSchematicDeviceInfo(finalized) };
 		}
 		catch (err) {
 			console.error(PLUGIN_TAG, 'Bind component failed', err);
@@ -3054,12 +3291,12 @@
 		return String(device.name || '').trim().toLowerCase();
 	}
 
-	function calcMatchScore(g, device) {
+	function calcMatchScore(g, device, columns = matchColumns) {
 		// 有选中列时，按选中列计算（只比对勾选列对应的器件字段）
-		if (matchColumns.length) {
+		if (columns.length) {
 			let matchedCols = 0;
 			let totalCols = 0;
-			for (const col of matchColumns) {
+			for (const col of columns) {
 				const bomVal = extractCoreValue(String(g._raw[col] || '')).trim().toLowerCase();
 				if (!bomVal)
 					continue;
@@ -3108,34 +3345,24 @@
 	/**
 	 * 封装降级匹配（标准路径）：用封装列的值搜索 lib_Footprint
 	 */
-	async function findFootprintFallback(g) {
+	async function findFootprintFallback(g, libraryUuid = selectedLibraryUuid, search = keyword => eda.lib_Footprint.search(keyword, libraryUuid || undefined), column = footprintColumn) {
 		let keyword = '';
-		if (footprintColumn)
-			keyword = String(g._raw[footprintColumn] || '').trim();
+		if (column)
+			keyword = String(g._raw[column] || '').trim();
 		if (!keyword)
-			keyword = String(g.pkg || '').trim();
+			keyword = String(g.pkg || '').trim() || String(g._raw['Origin Footprint'] || '').trim();
 		if (!keyword)
 			return { bestMatch: null, candidates: [], matchScore: 0 };
 
 		try {
-			const fpResults = await eda.lib_Footprint.search(keyword);
+			const fpResults = await search(keyword);
 			if (!fpResults || !fpResults.length)
 				return { bestMatch: null, candidates: [], matchScore: 0 };
 
-			const fp = fpResults[0];
-			const deviceInfo = {
-				name: fp.name,
-				package: fp.name,
-				footprintUuid: fp.uuid || '',
-				footprintLibraryUuid: fp.libraryUuid || '',
-				_footprintOnly: true,
-				lcsc: '',
-				manufacturer: '',
-				description: fp.description || '',
-			};
+			const candidates = fpResults.map(item => ({ device: normalizeFootprintMatch(item, libraryUuid), score: 100 }));
 			return {
-				bestMatch: deviceInfo,
-				candidates: fpResults.map(f => ({ device: { name: f.name, package: f.name }, score: 100 })),
+				bestMatch: candidates[0].device,
+				candidates,
 				matchScore: 100,
 				footprintOnly: true,
 			};
@@ -3150,6 +3377,7 @@
 	 * 封装降级匹配（AI 路径）：让 AI 根据匹配依据列推断封装关键词，搜索 lib_Footprint
 	 */
 	async function findFootprintFallbackAI(g) {
+		const libraryUuid = selectedLibraryUuid;
 		// 构建器件信息
 		const infoParts = [];
 		if (g.pkg)
@@ -3188,27 +3416,17 @@
 
 		// AI 无结果时回退到标准路径
 		if (!keyword)
-			return findFootprintFallback(g);
+			return findFootprintFallback(g, libraryUuid);
 
 		try {
-			const fpResults = await eda.lib_Footprint.search(keyword);
+			const fpResults = await eda.lib_Footprint.search(keyword, libraryUuid || undefined);
 			if (!fpResults || !fpResults.length)
-				return findFootprintFallback(g);
+				return findFootprintFallback(g, libraryUuid);
 
-			const fp = fpResults[0];
-			const deviceInfo = {
-				name: fp.name,
-				package: fp.name,
-				footprintUuid: fp.uuid || '',
-				footprintLibraryUuid: fp.libraryUuid || '',
-				_footprintOnly: true,
-				lcsc: '',
-				manufacturer: '',
-				description: fp.description || '',
-			};
+			const candidates = fpResults.map(item => ({ device: normalizeFootprintMatch(item, libraryUuid), score: 100 }));
 			return {
-				bestMatch: deviceInfo,
-				candidates: fpResults.map(f => ({ device: { name: f.name, package: f.name }, score: 100 })),
+				bestMatch: candidates[0].device,
+				candidates,
 				matchScore: 100,
 				footprintOnly: true,
 				aiKeyword: keyword,
@@ -3216,7 +3434,7 @@
 		}
 		catch (err) {
 			console.error(PLUGIN_TAG, 'AI footprint fallback search failed', err);
-			return findFootprintFallback(g);
+			return findFootprintFallback(g, libraryUuid);
 		}
 	}
 
@@ -3224,11 +3442,11 @@
 	 * 对单个 BOM 分组执行匹配
 	 * 使用选定的多选匹配列作为搜索关键词
 	 */
-	async function findMatches(g) {
+	async function findMatches(g, search, columns) {
 		// 构建搜索关键词：组合所有选中列的值
 		let keyword = '';
-		if (matchColumns.length) {
-			keyword = matchColumns
+		if (columns.length) {
+			keyword = columns
 				.map(c => String(g._raw[c] || '').trim())
 				.filter(Boolean)
 				.join(' ');
@@ -3243,13 +3461,13 @@
 		const coreKeyword = extractCoreValue(keyword);
 
 		// 搜索器件库：先用核心值搜索，再用完整值搜索
-		let results = await searchDevice(coreKeyword);
+		let results = await search(coreKeyword);
 		if (!results.length && coreKeyword !== keyword) {
-			results = await searchDevice(keyword);
+			results = await search(keyword);
 		}
 		// 若无结果且有 MPN，再用 MPN 搜索
 		if (!results.length && g.mpn && keyword !== g.mpn) {
-			results = await searchDevice(g.mpn);
+			results = await search(g.mpn);
 		}
 
 		if (!results.length) {
@@ -3259,7 +3477,7 @@
 		// 计算每个结果的匹配度
 		const scored = results.map(d => ({
 			device: d,
-			score: calcMatchScore(g, d),
+			score: calcMatchScore(g, d, columns),
 		})).sort((a, b) => b.score - a.score);
 
 		const best = scored[0];
@@ -3271,41 +3489,63 @@
 	}
 
 	/**
-	 * 对全部 BOM 执行匹配（并行处理，每批 5 个）
+	 * 普通匹配只处理待绑定组和用户选中的组，每次最多并行 5 个库请求。
 	 */
 	async function matchAll() {
+		const button = document.getElementById('btnMatch');
+		if (button?.disabled)
+			return;
 		// AI 启用时走 AI 匹配
 		if (aiSettings.enabled && aiSettings.apiUrl && aiSettings.apiKey) {
 			await aiMatchAll();
 			return;
 		}
 
-		const total = bomData.length;
-		if (!total)
+		const source = bomData;
+		const groups = source.filter(g => g.designatorList.some(d => selectedDesignators.has(d) || !bindStatus[d]?.bound));
+		const total = groups.length;
+		if (!total) {
+			if (source.length)
+				showToast(i18n('没有待匹配的器件组，可勾选已绑定的组重新匹配'), 'info');
 			return;
+		}
+		const libraryUuid = selectedLibraryUuid;
+		const columns = matchColumns;
+		const fallbackEnabled = fallbackFootprintEnabled;
+		const fallbackColumn = footprintColumn;
+		const schedule = createSearchQueue(5);
+		const searchDevices = (keyword) => {
+			const key = keyword.trim();
+			return key ? schedule(`device:${key}`, () => source === bomData ? searchDevice(key, libraryUuid) : []) : [];
+		};
+		const searchFootprints = keyword => schedule(`footprint:${keyword}`, () => source === bomData ? eda.lib_Footprint.search(keyword, libraryUuid || undefined) : []);
 
 		// 显示进度条
 		const progressBar = $('#progressBar');
 		const progressFill = $('#progressFill');
 		const progressText = $('#progressText');
+		if (button)
+			button.disabled = true;
+		if (progressFill)
+			progressFill.style.width = '0%';
+		if (progressText)
+			progressText.textContent = i18n('匹配中 ${1}/${2} (${3}%)', 0, total, 0);
 		if (progressBar)
 			show(progressBar);
 
 		let completed = 0;
-		const batchSize = 5;
-
-		// 分批并行处理
-		for (let i = 0; i < total; i += batchSize) {
-			const batch = bomData.slice(i, i + batchSize);
-			const promises = batch.map(async (g) => {
+		try {
+			await Promise.all(groups.map(async (g) => {
 				const key = g.designatorList.join(',');
-				matchResults[key] = await findMatches(g);
-				// 降级匹配封装
-				if (!matchResults[key].bestMatch && fallbackFootprintEnabled) {
-					const fpResult = await findFootprintFallback(g);
+				let result = await findMatches(g, searchDevices, columns);
+				if (!result.bestMatch && fallbackEnabled && source === bomData) {
+					const fpResult = await findFootprintFallback(g, libraryUuid, searchFootprints, fallbackColumn);
 					if (fpResult.bestMatch)
-						matchResults[key] = fpResult;
+						result = fpResult;
 				}
+				if (source !== bomData)
+					return;
+				matchResults[key] = result;
 				// 初始化绑定状态
 				g.designatorList.forEach((d) => {
 					if (!(d in bindStatus))
@@ -3319,54 +3559,26 @@
 					progressFill.style.width = `${pct}%`;
 				if (progressText)
 					progressText.textContent = i18n('匹配中 ${1}/${2} (${3}%)', completed, total, pct);
-			});
-
-			await Promise.all(promises);
+			}));
+			if (source === bomData) {
+				const matchedStatuses = new Set(groups
+					.filter(g => matchResults[g.designatorList.join(',')]?.bestMatch)
+					.map(getGroupStatus));
+				for (const [status, id] of [['pending', 'filterPending'], ['bound', 'filterBound']]) {
+					const filter = document.getElementById(id);
+					if (filter && matchedStatuses.has(status))
+						filter.checked = true;
+				}
+				renderTable(searchInput.value);
+				showToast(i18n('匹配完成，共 ${1} 组', total), 'success');
+			}
 		}
-
-		// 隐藏进度条
-		if (progressBar)
-			hide(progressBar);
-		renderTable();
-		showToast(i18n('匹配完成，共 ${1} 组', total), 'success');
-	}
-
-	// ============ SVG 生成（封装预览 + 原理图符号） ============
-
-	function genPkgSVG(p, w = 80, h = 50) {
-		const P = (p || '').toUpperCase();
-		if (P.includes('0603') && !P.includes('100'))
-			return `<svg width="${w}" height="${h}"><rect x="${w * 0.12}" y="${h * 0.25}" width="${w * 0.22}" height="${h * 0.5}" fill="#cbd5e1"/><rect x="${w * 0.38}" y="${h * 0.15}" width="${w * 0.28}" height="${h * 0.7}" rx="3" fill="#475569"/><rect x="${w * 0.70}" y="${h * 0.25}" width="${w * 0.22}" height="${h * 0.5}" fill="#cbd5e1"/></svg>`;
-		if (P.includes('0805'))
-			return `<svg width="${w}" height="${h}"><rect x="${w * 0.10}" y="${h * 0.22}" width="${w * 0.24}" height="${h * 0.56}" fill="#cbd5e1"/><rect x="${w * 0.36}" y="${h * 0.10}" width="${w * 0.30}" height="${h * 0.80}" rx="3" fill="#475569"/><rect x="${w * 0.68}" y="${h * 0.22}" width="${w * 0.24}" height="${h * 0.56}" fill="#cbd5e1"/></svg>`;
-		if (P.includes('SOT-23') && !P.includes('SOT-223'))
-			return `<svg width="${w}" height="${h}"><rect x="${w * 0.20}" y="${h * 0.10}" width="${w * 0.60}" height="${h * 0.55}" rx="4" fill="#334155"/><rect x="${w * 0.20}" y="${h * 0.60}" width="${w * 0.12}" height="${h * 0.35}" fill="#cbd5e1"/><rect x="${w * 0.44}" y="${h * 0.60}" width="${w * 0.12}" height="${h * 0.35}" fill="#cbd5e1"/><rect x="${w * 0.68}" y="${h * 0.60}" width="${w * 0.12}" height="${h * 0.35}" fill="#cbd5e1"/></svg>`;
-		if (P.includes('SOT-223'))
-			return `<svg width="${w}" height="${h}"><rect x="${w * 0.10}" y="${h * 0.05}" width="${w * 0.80}" height="${h * 0.55}" rx="4" fill="#334155"/><rect x="${w * 0.12}" y="${h * 0.55}" width="${w * 0.18}" height="${h * 0.40}" fill="#cbd5e1"/><rect x="${w * 0.41}" y="${h * 0.55}" width="${w * 0.18}" height="${h * 0.40}" fill="#cbd5e1"/><rect x="${w * 0.70}" y="${h * 0.55}" width="${w * 0.18}" height="${h * 0.40}" fill="#cbd5e1"/></svg>`;
-		if (P.includes('SOP-8'))
-			return `<svg width="${w}" height="${h}"><rect x="${w * 0.08}" y="${h * 0.15}" width="${w * 0.84}" height="${h * 0.60}" rx="3" fill="#334155"/>${Array.from({ length: 4 }, (_, i) => `<rect x="${w * 0.02}" y="${h * (0.22 + i * 0.15)}" width="${w * 0.12}" height="${h * 0.08}" rx="1" fill="#cbd5e1"/><rect x="${w * 0.86}" y="${h * (0.22 + i * 0.15)}" width="${w * 0.12}" height="${h * 0.08}" rx="1" fill="#cbd5e1"/>`).join('')}</svg>`;
-		if (P.includes('LQFP'))
-			return `<svg width="${w}" height="${h}"><rect x="${w * 0.12}" y="${h * 0.08}" width="${w * 0.76}" height="${h * 0.84}" rx="2" fill="#334155"/><circle cx="${w * 0.16}" cy="${h * 0.16}" r="${w * 0.03}" fill="#fbbf24"/></svg>`;
-		if (P.includes('SMA'))
-			return `<svg width="${w}" height="${h}"><rect x="${w * 0.08}" y="${h * 0.22}" width="${w * 0.28}" height="${h * 0.56}" fill="#cbd5e1"/><rect x="${w * 0.36}" y="${h * 0.12}" width="${w * 0.30}" height="${h * 0.76}" rx="3" fill="#475569"/><rect x="${w * 0.66}" y="${h * 0.22}" width="${w * 0.28}" height="${h * 0.56}" fill="#cbd5e1"/></svg>`;
-		if (P.includes('SOD'))
-			return `<svg width="${w}" height="${h}"><rect x="${w * 0.08}" y="${h * 0.25}" width="${w * 0.30}" height="${h * 0.50}" fill="#cbd5e1"/><rect x="${w * 0.38}" y="${h * 0.18}" width="${w * 0.28}" height="${h * 0.64}" rx="3" fill="#475569"/><rect x="${w * 0.66}" y="${h * 0.25}" width="${w * 0.30}" height="${h * 0.50}" fill="#cbd5e1"/></svg>`;
-		return `<svg width="${w}" height="${h}"><rect x="${w * 0.1}" y="${h * 0.15}" width="${w * 0.8}" height="${h * 0.7}" rx="4" fill="#e2e8f0"/><text x="${w * 0.5}" y="${h * 0.55}" text-anchor="middle" font-size="10">${escapeHtml(P.substring(0, 8))}</text></svg>`;
-	}
-
-	function genSymSVG(name, w = 70, h = 50) {
-		const n = (name || '').toLowerCase();
-		let s = '';
-		if (n.includes('res') || n.includes(i18n('电阻')))
-			s = `<polyline points="${w * 0.1},${h * 0.5} ${w * 0.25},${h * 0.2} ${w * 0.45},${h * 0.5} ${w * 0.65},${h * 0.8} ${w * 0.9},${h * 0.5}" fill="none" stroke="#2563eb" stroke-width="2"/>`;
-		else if (n.includes('cap') || n.includes(i18n('电容')))
-			s = `<line x1="${w * 0.4}" y1="${h * 0.2}" x2="${w * 0.4}" y2="${h * 0.8}" stroke="#2563eb" stroke-width="2"/><line x1="${w * 0.6}" y1="${h * 0.2}" x2="${w * 0.6}" y2="${h * 0.8}" stroke="#2563eb" stroke-width="2"/>`;
-		else if (n.includes('dio') || n.includes('led') || n.includes(i18n('二极管')))
-			s = `<polygon points="${w * 0.3},${h * 0.2} ${w * 0.7},${h * 0.5} ${w * 0.3},${h * 0.8}" fill="none" stroke="#2563eb" stroke-width="2"/><line x1="${w * 0.7}" y1="${h * 0.2}" x2="${w * 0.7}" y2="${h * 0.8}" stroke="#2563eb" stroke-width="2"/>`;
-		else if (n.includes('trans') || n.includes('mos') || n.includes(i18n('三极管')))
-			s = `<circle cx="${w * 0.5}" cy="${h * 0.5}" r="${w * 0.2}" fill="none" stroke="#2563eb" stroke-width="2"/><line x1="${w * 0.3}" y1="${h * 0.2}" x2="${w * 0.5}" y2="${h * 0.3}" stroke="#2563eb" stroke-width="2"/><line x1="${w * 0.5}" y1="${h * 0.7}" x2="${w * 0.7}" y2="${h * 0.8}" stroke="#2563eb" stroke-width="2"/>`;
-		else s = `<rect x="${w * 0.15}" y="${h * 0.15}" width="${w * 0.7}" height="${h * 0.7}" rx="4" fill="none" stroke="#2563eb" stroke-width="2"/><text x="${w * 0.5}" y="${h * 0.55}" text-anchor="middle" font-size="8" fill="#2563eb">IC</text>`;
-		return `<svg width="${w}" height="${h}">${s}</svg>`;
+		finally {
+			if (progressBar)
+				hide(progressBar);
+			if (button)
+				button.disabled = false;
+		}
 	}
 
 	// ============ 表格渲染 ============
@@ -3400,6 +3612,9 @@
 
 		// 动态渲染表头
 		renderTableHead();
+		updStats();
+		btnBatchBind.disabled = ![...selectedDesignators].some(d => !bindStatus[d]?.bound);
+		btnExport.disabled = !Object.values(bindStatus).some(b => b.bound);
 
 		const filtered = bomData.filter((g) => {
 			// 文本过滤（位号、型号、封装、值）
@@ -3428,6 +3643,7 @@
 
 		if (!sorted.length) {
 			tableBody.innerHTML = '';
+			emptyState.textContent = i18n(bomData.length ? '没有符合当前筛选条件的器件' : '📭 暂无数据');
 			show(emptyState);
 			return;
 		}
@@ -3519,27 +3735,16 @@
 			})
 			.join('');
 
-		updStats();
-		btnBatchBind.disabled = ![...selectedDesignators].some(d => !bindStatus[d]?.bound);
-		btnExport.disabled = !Object.values(bindStatus).some(b => b.bound);
-
 		hide(emptyState);
 	}
 
 	function updStats() {
-		let b = 0;
-		let p = 0;
-		let u = 0;
-		bomData.forEach((g) => {
-			if (g.designatorList.some(d => bindStatus[d]?.bound))
-				b++;
-			else if (matchResults[g.designatorList.join(',')]?.bestMatch)
-				p++;
-			else u++;
-		});
-		$('#statBound').textContent = b;
-		$('#statPending').textContent = p;
-		$('#statUnmatched').textContent = u;
+		const counts = { bound: 0, pending: 0, unmatched: 0 };
+		for (const group of bomData)
+			counts[getGroupStatus(group)]++;
+		$('#statBound').textContent = counts.bound;
+		$('#statPending').textContent = counts.pending;
+		$('#statUnmatched').textContent = counts.unmatched;
 		$('#statTotal').textContent = bomData.length;
 	}
 
@@ -3584,8 +3789,8 @@
 		for (const col of bomColumns) {
 			const checked = matchColumns.includes(col) ? 'checked' : '';
 			bodyHtml += `<label style="display:flex;align-items:center;gap:8px;padding:8px 12px;margin:4px 0;border:1px solid var(--border-light);border-radius:6px;cursor:pointer;">
-				<input type="checkbox" value="${col}" ${checked} onchange="window.__app.onMatchColChange()">
-				<span>${col}</span>
+				<input type="checkbox" value="${escapeAttr(col)}" ${checked} onchange="window.__app.onMatchColChange()">
+				<span>${escapeHtml(getBomColumnLabel(col))}</span>
 			</label>`;
 		}
 
@@ -3627,7 +3832,7 @@
 		if (!tagsEl)
 			return;
 		tagsEl.innerHTML = matchColumns.map(c =>
-			`<span class="tag">${c}<span onclick="window.__app.removeMatchColumn('${c}')" style="cursor:pointer;">×</span></span>`,
+			`<span class="tag">${escapeHtml(getBomColumnLabel(c))}<span data-column="${escapeAttr(c)}" onclick="window.__app.removeMatchColumn(this.dataset.column)" style="cursor:pointer;">×</span></span>`,
 		).join('');
 	}
 
@@ -3656,6 +3861,14 @@
 		return null;
 	}
 
+	function getPendingSchematicDevice(group) {
+		for (const designator of group.designatorList) {
+			if (!bindStatus[designator]?.bound && schematicDevices.has(designator))
+				return schematicDevices.get(designator);
+		}
+		return null;
+	}
+
 	async function viewDetail(k) {
 		currentDetailKey = k;
 		const g = bomData.find(x => x.designatorList.join(',') === k);
@@ -3664,6 +3877,8 @@
 		const mr = matchResults[k];
 		const best = mr?.bestMatch;
 		const boundDevice = getBoundDevice(g);
+		const pendingDevice = getPendingSchematicDevice(g);
+		const schematicDevice = pendingDevice || boundDevice;
 
 		detailPanel.classList.remove('collapsed');
 		hide(panelEmpty);
@@ -3687,7 +3902,7 @@
 			h += `<div style="margin-bottom:12px;"><b>${i18n('匹配依据数据')}</b></div>`;
 			for (const col of displayCols) {
 				const val = g._raw[col] || '';
-				h += `<div style="display:flex;justify-content:space-between;padding:4px 0;"><span style="color:var(--text-muted);">${escapeHtml(col)}</span><span>${escapeHtml(val || '-')}</span></div>`;
+				h += `<div style="display:flex;justify-content:space-between;padding:4px 0;"><span style="color:var(--text-muted);">${escapeHtml(getBomColumnLabel(col))}</span><span>${escapeHtml(val || '-')}</span></div>`;
 			}
 		}
 
@@ -3696,16 +3911,18 @@
 		const cellStyle = 'flex:1;text-align:center;min-width:0;';
 		const imgBoxStyle = 'height:80px;display:flex;align-items:center;justify-content:center;background:var(--surface-alt);border-radius:6px;padding:4px;cursor:pointer;transition:border-color 0.2s;border:1px solid var(--border-light);';
 
-		// 当前绑定器件（始终展示封装和符号）
-		if (boundDevice) {
-			h += `<div style="margin-top:16px;display:flex;align-items:center;gap:8px;"><b>${i18n('当前绑定器件')}</b><button class="btn-icon" title="${i18n('重新加载图片')}" onclick="window.__app.reloadRenderImages('bound')" style="font-size:14px;opacity:0.6;">🔄</button></div>`;
+		if (schematicDevice) {
+			const title = pendingDevice ? '原理图器件' : '当前绑定器件';
+			h += `<div style="margin-top:16px;display:flex;align-items:center;gap:8px;"><b>${i18n(title)}</b><button class="btn-icon" title="${i18n('重新加载图片')}" onclick="window.__app.reloadRenderImages('schematic')" style="font-size:14px;opacity:0.6;">🔄</button></div>`;
 			h += `<div style="display:flex;gap:8px;margin:8px 0;">`;
-			h += `<div style="${cellStyle}"><div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">${i18n('封装')}</div><div id="fpRenderBound" style="${imgBoxStyle}" onclick="window.__app.previewRender('fpBound')">${genPkgSVG(boundDevice.package || '', 80, 50)}</div></div>`;
-			h += `<div style="${cellStyle}"><div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">${i18n('符号')}</div><div id="symRenderBound" style="${imgBoxStyle}" onclick="window.__app.previewRender('symBound')">${genSymSVG(boundDevice.symbolName || boundDevice.name || '', 70, 50)}</div></div>`;
+			if (schematicDevice.footprintUuid) {
+				h += `<div style="${cellStyle}"><div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">${i18n('封装')}</div><div id="fpRenderBound" style="${imgBoxStyle}" onclick="window.__app.previewRender('fpBound')">${previewStatus('加载预览中...')}</div></div>`;
+			}
+			h += `<div style="${cellStyle}"><div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">${i18n('符号')}</div><div id="symRenderBound" style="${imgBoxStyle}" onclick="window.__app.previewRender('symBound')">${previewStatus('加载预览中...')}</div></div>`;
 			h += `</div>`;
-			h += `<div style="display:flex;justify-content:space-between;padding:3px 0;"><span style="color:var(--text-muted);">${i18n('型号')}</span><span>${escapeHtml(boundDevice.name || '-')}</span></div>`;
-			h += `<div style="display:flex;justify-content:space-between;padding:3px 0;"><span style="color:var(--text-muted);">${i18n('封装')}</span><span>${escapeHtml(boundDevice.package || '-')}</span></div>`;
-			h += `<div style="display:flex;justify-content:space-between;padding:3px 0;"><span style="color:var(--text-muted);">LCSC</span><span>${escapeHtml(boundDevice.lcsc || '-')}</span></div>`;
+			h += `<div style="display:flex;justify-content:space-between;padding:3px 0;"><span style="color:var(--text-muted);">${i18n('型号')}</span><span>${escapeHtml(schematicDevice.name || '-')}</span></div>`;
+			h += `<div style="display:flex;justify-content:space-between;padding:3px 0;"><span style="color:var(--text-muted);">${i18n('封装')}</span><span>${escapeHtml(schematicDevice.footprintUuid ? schematicDevice.package || '-' : i18n('未关联封装'))}</span></div>`;
+			h += `<div style="display:flex;justify-content:space-between;padding:3px 0;"><span style="color:var(--text-muted);">LCSC</span><span>${escapeHtml(schematicDevice.lcsc || '-')}</span></div>`;
 		}
 
 		// 最佳匹配器件
@@ -3722,8 +3939,8 @@
 			if (productImageUrl) {
 				h += `<div style="${cellStyle}"><div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">${i18n('产品图')}</div><div style="${imgBoxStyle}" onclick="window.__app.previewImage('${escapeAttr(productImageUrl)}','${escapeAttr(i18n('产品图'))}')"><img src="${escapeAttr(productImageUrl)}" style="${imgStyle}" onerror="this.parentElement.innerHTML='<span style=\\'color:var(--text-muted);font-size:11px\\'>${i18n('无图片')}</span>'"></div></div>`;
 			}
-			h += `<div style="${cellStyle}"><div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">${i18n('封装')}</div><div id="fpRender" style="${imgBoxStyle}" onclick="window.__app.previewRender('fp')">${genPkgSVG(best.package || best.pkg || '', 80, 50)}</div></div>`;
-			h += `<div style="${cellStyle}"><div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">${i18n('符号')}</div><div id="symRender" style="${imgBoxStyle}" onclick="window.__app.previewRender('sym')">${genSymSVG(best.name || best.mpn || '', 70, 50)}</div></div>`;
+			h += `<div style="${cellStyle}"><div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">${i18n('封装')}</div><div id="fpRender" style="${imgBoxStyle}" onclick="window.__app.previewRender('fp')">${previewStatus('加载预览中...')}</div></div>`;
+			h += `<div style="${cellStyle}"><div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">${i18n('符号')}</div><div id="symRender" style="${imgBoxStyle}" onclick="window.__app.previewRender('sym')">${previewStatus('加载预览中...')}</div></div>`;
 			h += `</div>`;
 			const valKeywords = ['value', 'name', i18n('元件名称'), 'marking code', i18n('型号'), 'comment'];
 			let bomValue = '';
@@ -3739,12 +3956,12 @@
 			const fields = [
 				['Value', bomValue || '-'],
 				[i18n('型号'), best.name || best.mpn],
-				[i18n('封装'), best.package || best.pkg],
+				[i18n('封装'), best.package || best.pkg, 'bestFootprintName'],
 				[i18n('制造商'), best.manufacturer || '-'],
 				['LCSC', best.lcsc || '-'],
 				[i18n('描述'), best.description || '-'],
 			];
-			h += fields.map(([key, val]) => `<div style="display:flex;justify-content:space-between;padding:3px 0;"><span style="color:var(--text-muted);">${escapeHtml(key)}</span><span>${escapeHtml(val || '-')}</span></div>`).join('');
+			h += fields.map(([key, val, id]) => `<div style="display:flex;justify-content:space-between;padding:3px 0;"><span style="color:var(--text-muted);">${escapeHtml(key)}</span><span${id ? ` id="${id}"` : ''}>${escapeHtml(val || '-')}</span></div>`).join('');
 			h += `<button class="btn btn-success" style="width:100%;margin-top:12px;" onclick="window.__app.bindGroup('${k}')">${i18n('绑定该器件')}</button>`;
 		}
 
@@ -3789,33 +4006,47 @@
 
 		panelContent.innerHTML = h;
 
-		// 异步获取渲染图（符号/封装）
 		if (best) {
-			fetchRenderImages(best).then((imgs) => {
-				const fpEl = document.getElementById('fpRender');
-				const symEl = document.getElementById('symRender');
-				if (imgs.footprintUrl && fpEl) {
-					fpEl.innerHTML = `<img src="${escapeAttr(sanitizeImageUrl(imgs.footprintUrl))}" style="max-width:120px;max-height:80px;object-fit:contain;">`;
-				}
-				if (imgs.symbolUrl && symEl) {
-					symEl.innerHTML = `<img src="${escapeAttr(sanitizeImageUrl(imgs.symbolUrl))}" style="max-width:120px;max-height:80px;object-fit:contain;">`;
-				}
-			}).catch(() => {});
+			loadDevicePreviews(best, 'fpRender', 'symRender', 120, 80, {
+				originalFootprintName: g._raw['Origin Footprint'],
+				keepFootprint: bindOptions.keepFootprint && !mr.footprintOnly && !best._footprintOnly,
+				keepSymbol: bindOptions.keepSymbol,
+				instance: schematicDevice,
+				nameElement: document.getElementById('bestFootprintName'),
+			});
 		}
+		if (schematicDevice)
+			loadDevicePreviews(schematicDevice, 'fpRenderBound', 'symRenderBound', 120, 80);
+	}
 
-		// 异步获取当前绑定器件的渲染图
-		if (boundDevice) {
-			fetchRenderImages(boundDevice).then((imgs) => {
-				const fpEl = document.getElementById('fpRenderBound');
-				const symEl = document.getElementById('symRenderBound');
-				if (imgs.footprintUrl && fpEl) {
-					fpEl.innerHTML = `<img src="${escapeAttr(sanitizeImageUrl(imgs.footprintUrl))}" style="max-width:120px;max-height:80px;object-fit:contain;">`;
-				}
-				if (imgs.symbolUrl && symEl) {
-					symEl.innerHTML = `<img src="${escapeAttr(sanitizeImageUrl(imgs.symbolUrl))}" style="max-width:120px;max-height:80px;object-fit:contain;">`;
-				}
-			}).catch(() => {});
+	function previewStatus(message) {
+		return `<span style="color:var(--text-muted);font-size:11px;">${escapeHtml(i18n(message))}</span>`;
+	}
+
+	function showPreviewThumbnail(element, imageUrl, status, width, height) {
+		if (!element)
+			return;
+		const url = sanitizeImageUrl(imageUrl);
+		element.innerHTML = url
+			? `<img src="${escapeAttr(url)}" style="max-width:${width}px;max-height:${height}px;object-fit:contain;">`
+			: previewStatus(status);
+	}
+
+	async function loadDevicePreviews(device, footprintId, symbolId, width, height, bindingContext) {
+		const footprint = document.getElementById(footprintId);
+		const symbol = document.getElementById(symbolId);
+		const images = await fetchRenderImages(device, bindingContext).catch(() => ({}));
+		if (bindingContext?.nameElement && images.footprintName) {
+			bindingContext.nameElement.textContent = images.bindingFootprint
+				? i18n('${1}（绑定时使用）', images.footprintName)
+				: images.footprintName;
 		}
+		const symbolStatus = device._footprintOnly && !device._schematicInstance ? '仅匹配封装' : '无预览';
+		showPreviewThumbnail(symbol, images.symbolUrl, symbolStatus, width, height);
+		const footprintStatus = images.footprintUuid === ''
+			? '未关联封装'
+			: device._schematicInstance || images.bindingFootprint ? '封装预览图读取失败' : '暂无封装预览图';
+		showPreviewThumbnail(footprint, images.footprintUrl, footprintStatus, width, height);
 	}
 
 	function closeDetail() {
@@ -3834,18 +4065,18 @@
 			return;
 		const mr = matchResults[currentDetailKey];
 		const best = mr?.bestMatch;
-		const boundDevice = getBoundDevice(g);
+		const schematicDevice = getPendingSchematicDevice(g) || getBoundDevice(g);
 
 		const devices = [];
-		if (type === 'bound' && boundDevice) {
-			devices.push(boundDevice);
+		if (type === 'schematic' && schematicDevice) {
+			devices.push(schematicDevice);
 		}
 		else if (type === 'best' && best) {
 			devices.push(best);
 		}
 		else {
-			if (boundDevice)
-				devices.push(boundDevice);
+			if (schematicDevice)
+				devices.push(schematicDevice);
 			if (best)
 				devices.push(best);
 		}
@@ -3857,6 +4088,7 @@
 					renderImageCache.delete(key);
 			}
 		}
+		previewDeviceCache.clear();
 		viewDetail(currentDetailKey);
 	}
 
@@ -3871,27 +4103,10 @@
 	function previewRender(type) {
 		const idMap = { fp: 'fpRender', sym: 'symRender', fpBound: 'fpRenderBound', symBound: 'symRenderBound' };
 		const container = document.getElementById(idMap[type]);
-		if (!container)
-			return;
-		const svg = container.querySelector('svg');
-		if (!svg) {
-			// 没有 SVG，尝试用整个内容预览
-			if (container.innerHTML.trim()) {
-				openPreviewModal(container.innerHTML, type === 'fp' ? i18n('封装') : i18n('符号'));
-			}
-			return;
-		}
-		const svgClone = svg.cloneNode(true);
-		// 放大尺寸
-		const origW = Number.parseFloat(svg.getAttribute('width')) || 80;
-		const origH = Number.parseFloat(svg.getAttribute('height')) || 50;
-		const scale = 4;
-		svgClone.setAttribute('width', origW * scale);
-		svgClone.setAttribute('height', origH * scale);
-		svgClone.style.width = `${origW * scale}px`;
-		svgClone.style.height = `${origH * scale}px`;
-		const title = type === 'fp' ? i18n('封装') : i18n('符号');
-		openPreviewModal(svgClone.outerHTML, title);
+		const title = type === 'fp' || type === 'fpBound' ? i18n('封装') : i18n('符号');
+		const img = container?.querySelector('img');
+		if (img)
+			previewImage(img.getAttribute('src'), title);
 	}
 
 	/** 统一预览弹窗（支持滚轮缩放 + 拖拽平移） */
@@ -3982,7 +4197,7 @@
 			defaultKeyword = mr.bestMatch.name;
 		}
 		if (!defaultKeyword) {
-			defaultKeyword = String(g.pkg || '').trim();
+			defaultKeyword = String(g.pkg || '').trim() || String(g._raw['Origin Footprint'] || '').trim();
 		}
 
 		// 显示搜索框弹窗
@@ -3994,7 +4209,7 @@
 				</div>
 				<div class="modal-body">
 					<div style="display:flex;gap:8px;margin-bottom:16px;">
-						<input type="text" id="fpSearchInput" class="search-input" placeholder="${i18n('输入封装关键词搜索...')}" style="flex:1;" value="${defaultKeyword}">
+						<input type="text" id="fpSearchInput" class="search-input" placeholder="${i18n('输入封装关键词搜索...')}" style="flex:1;" value="${escapeAttr(defaultKeyword)}">
 						<button class="btn btn-primary btn-sm" onclick="window.__app.doFootprintSearch('${k}')">${i18n('搜索')}</button>
 					</div>
 					<div id="fpSearchResults">
@@ -4015,6 +4230,7 @@
 	 */
 	async function doFootprintSearch(k) {
 		const keyword = document.getElementById('fpSearchInput')?.value?.trim();
+		const libraryUuid = selectedLibraryUuid;
 		if (!keyword) {
 			showToast(i18n('请输入封装关键词'), 'error');
 			return;
@@ -4027,7 +4243,7 @@
 		resultsDiv.innerHTML = `<div style="text-align:center;padding:20px;color:var(--text-muted);">${i18n('搜索中...')}</div>`;
 
 		try {
-			const fpResults = await eda.lib_Footprint.search(keyword);
+			const fpResults = await eda.lib_Footprint.search(keyword, libraryUuid || undefined);
 			if (!fpResults || !fpResults.length) {
 				resultsDiv.innerHTML = `<div style="text-align:center;padding:20px;color:var(--text-muted);">${i18n('未找到匹配的封装')}</div>`;
 				return;
@@ -4037,23 +4253,12 @@
 			const fpList = [];
 			for (let i = 0; i < Math.min(10, fpResults.length); i++) {
 				const fp = fpResults[i];
-				let renderUrl = '';
-				try {
-					const blob = await eda.lib_Footprint.getRenderImage({
-						footprintUuid: fp.uuid,
-						libraryUuid: fp.libraryUuid,
-					});
-					if (blob) {
-						renderUrl = await blobToDataUrl(blob);
-					}
-				}
-				catch {
-					// 忽略渲染图获取失败
-				}
+				const scope = libraryUuid === 'project' ? libraryUuid : fp.libraryUuid;
+				const renderUrl = await tryGetRenderImage('footprint', fp.uuid, scope);
 				fpList.push({
 					name: fp.name,
 					uuid: fp.uuid,
-					libraryUuid: fp.libraryUuid,
+					libraryUuid: scope,
 					description: fp.description || '',
 					renderUrl,
 				});
@@ -4064,9 +4269,7 @@
 			fpList.forEach((fp, idx) => {
 				const isBest = idx === 0;
 				html += `<div class="candidate-item" onclick="window.__app.selectFootprint('${k}', ${idx})" style="display:flex;align-items:center;gap:16px;padding:12px;${isBest ? 'border:2px solid var(--primary);' : ''}">
-					<div style="min-width:100px;text-align:center;">
-						${fp.renderUrl ? `<img src="${fp.renderUrl}" style="max-width:90px;max-height:60px;object-fit:contain;">` : `<div style="width:90px;height:60px;background:var(--bg-image);border-radius:4px;display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:11px;">${i18n('无预览')}</div>`}
-					</div>
+					<div data-footprint-preview="${idx}" style="min-width:100px;text-align:center;"></div>
 					<div style="flex:1;min-width:0;">
 						<div style="font-weight:500;font-size:14px;">${fp.name}</div>
 						<div style="font-size:11px;color:var(--text-muted);margin-top:4px;">${fp.description || '-'}</div>
@@ -4077,6 +4280,10 @@
 			});
 
 			resultsDiv.innerHTML = html;
+			fpList.forEach((fp, idx) => {
+				const thumbnail = resultsDiv.querySelector(`[data-footprint-preview="${idx}"]`);
+				showPreviewThumbnail(thumbnail, fp.renderUrl, '暂无封装预览图', 90, 60);
+			});
 			window.__fpMatchResults = fpList;
 		}
 		catch (err) {
@@ -4092,16 +4299,7 @@
 			return;
 		document.getElementById('fpMatchOverlay')?.remove();
 		// 构建设备信息并直接绑定
-		const deviceInfo = {
-			name: fp.name,
-			package: fp.name,
-			footprintUuid: fp.uuid || '',
-			footprintLibraryUuid: fp.libraryUuid || '',
-			_footprintOnly: true,
-			lcsc: '',
-			manufacturer: '',
-			description: fp.description || '',
-		};
+		const deviceInfo = normalizeFootprintMatch(fp);
 		bindGroup(k, deviceInfo);
 	}
 
@@ -4119,11 +4317,7 @@
 		showToast(i18n('正在绑定 ${1}...', g.designatorStr), 'info');
 
 		// 封装降级结果：只有封装数据，强制保留符号
-		const origBindOptions = { ...bindOptions };
 		const footprintOnlyBinding = mr?.footprintOnly === true || device?._footprintOnly === true;
-		if (footprintOnlyBinding) {
-			bindOptions = { ...bindOptions, keepSymbol: true, keepFootprint: false };
-		}
 
 		// 显示进度条
 		const progressBar = $('#progressBar');
@@ -4148,14 +4342,14 @@
 				console.warn(PLUGIN_TAG, 'No primitiveId for', d);
 				continue;
 			}
-			const result = await bindComponent(primitiveId, device, { strictKeepSymbol: footprintOnlyBinding });
+			const result = await queueEditorTask(() => bindComponent(primitiveId, device, { footprintOnly: footprintOnlyBinding }));
 			if (result) {
 				g._primitiveIds[d] = result.newPrimitiveId;
 				designatorToPrimitiveId[d] = result.newPrimitiveId;
 				// 保存绑定信息和原始器件信息（用于解绑时还原）
 				bindStatus[d] = {
 					bound: true,
-					deviceInfo: { ...device },
+					deviceInfo: { ...device, ...result.deviceInfo },
 					originalInfo: result.saved,
 					newPrimitiveId: result.newPrimitiveId,
 				};
@@ -4181,8 +4375,6 @@
 		else {
 			showToast(i18n('绑定失败，请查看控制台日志'), 'error');
 		}
-
-		bindOptions = origBindOptions;
 	}
 
 	async function unbindGroup(k) {
@@ -4220,6 +4412,16 @@
 
 			try {
 				await activatePrimitiveDocument(currentPid);
+				if (saved.modifiedInPlace) {
+					if (await restoreComponentInPlace(currentPid, saved)) {
+						bindStatus[d] = { bound: false, deviceInfo: null };
+						restoreCount++;
+						const restored = await eda.sch_PrimitiveComponent.get(currentPid).catch(() => null);
+						if (restored)
+							schematicDevices.set(d, getSchematicDeviceInfo(restored));
+					}
+					continue;
+				}
 				await clearNoConnectedPins(currentPid);
 				const restoredComp = await restoreSavedComponent(saved, true);
 				if (!restoredComp)
@@ -4248,6 +4450,7 @@
 				designatorToPrimitiveId[d] = restoredPrimitiveId;
 				bindStatus[d] = { bound: false, deviceInfo: null };
 				restoreCount++;
+				schematicDevices.set(d, getSchematicDeviceInfo(finalized));
 			}
 			catch (err) {
 				console.error(PLUGIN_TAG, 'Restore component failed for', d, err);
@@ -4306,13 +4509,13 @@
 			const primitiveId = g._primitiveIds[d] || designatorToPrimitiveId[d];
 			if (!primitiveId)
 				continue;
-			const result = await bindComponent(primitiveId, mr.bestMatch);
+			const result = await queueEditorTask(() => bindComponent(primitiveId, mr.bestMatch, { footprintOnly: mr.footprintOnly }));
 			if (result) {
 				g._primitiveIds[d] = result.newPrimitiveId;
 				designatorToPrimitiveId[d] = result.newPrimitiveId;
 				bindStatus[d] = {
 					bound: true,
-					deviceInfo: { ...mr.bestMatch },
+					deviceInfo: { ...mr.bestMatch, ...result.deviceInfo },
 					originalInfo: result.saved,
 					newPrimitiveId: result.newPrimitiveId,
 				};
@@ -4331,7 +4534,13 @@
 		}, 1500);
 
 		renderTable(searchInput.value);
-		showToast(i18n('✅ 批量绑定完成 ${1}/${2}', count, toBind.length), 'success');
+		if (count > 0) {
+			if (currentDetailKey && !detailPanel.classList.contains('collapsed'))
+				viewDetail(currentDetailKey);
+			showToast(i18n('✅ 批量绑定完成 ${1}/${2}', count, toBind.length), 'success');
+		}
+		else
+			showToast(i18n('绑定失败，请查看控制台日志'), 'error');
 	}
 
 	// ============ 手动匹配 / 编辑 ============
@@ -4395,8 +4604,8 @@
 			const descText = d.description ? `${d.description.substring(0, 50)}...` : '-';
 			html += `<div class="candidate-item" onclick="window.__app.selectManualDevice(${i})" data-idx="${i}" style="display:flex;align-items:center;gap:12px;padding:12px;">
 					<div class="manual-device-img" id="manualImg${i}" style="min-width:80px;text-align:center;">${imgHtml}</div>
-					<div class="manual-fp-render" id="manualFp${i}" style="min-width:60px;text-align:center;">${genPkgSVG(d.package, 50, 35)}</div>
-					<div class="manual-sym-render" id="manualSym${i}" style="min-width:50px;text-align:center;">${genSymSVG(d.name, 45, 30)}</div>
+					<div class="manual-fp-render" id="manualFp${i}" style="min-width:60px;text-align:center;">${previewStatus('加载预览中...')}</div>
+					<div class="manual-sym-render" id="manualSym${i}" style="min-width:50px;text-align:center;">${previewStatus('加载预览中...')}</div>
 					<div style="flex:1;min-width:0;">
 						<div style="font-weight:600;font-size:13px;">${d.name || '-'}</div>
 						<div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${i18n('封装: ${1} | 制造商: ${2}', d.package || '-', d.manufacturer || '-')}</div>
@@ -4411,21 +4620,8 @@
 		window.__manualResults = results;
 
 		// 异步加载渲染图
-		for (let i = 0; i < Math.min(20, results.length); i++) {
-			const d = results[i];
-			if (d.uuid && d.libraryUuid) {
-				fetchRenderImages(d).then((imgs) => {
-					const fpEl = document.getElementById(`manualFp${i}`);
-					const symEl = document.getElementById(`manualSym${i}`);
-					if (imgs.footprintUrl && fpEl) {
-						fpEl.innerHTML = `<img src="${imgs.footprintUrl}" style="max-width:50px;max-height:35px;object-fit:contain;">`;
-					}
-					if (imgs.symbolUrl && symEl) {
-						symEl.innerHTML = `<img src="${imgs.symbolUrl}" style="max-width:45px;max-height:30px;object-fit:contain;">`;
-					}
-				}).catch(() => {});
-			}
-		}
+		for (let i = 0; i < sliced.length; i++)
+			loadDevicePreviews(sliced[i], `manualFp${i}`, `manualSym${i}`, 50, 35);
 	}
 
 	function selectManualDevice(idx) {
@@ -4535,7 +4731,7 @@
 
 	async function runDRC() {
 		showToast(i18n('正在执行DRC检查...'), 'info');
-		const errors = await runDrcCheck();
+		const errors = await queueEditorTask(runDrcCheck);
 		if (errors === null) {
 			showToast(i18n('DRC检查执行失败'), 'error');
 			return;
@@ -4743,6 +4939,7 @@
 			bomData = groupBomItems(dataRows, headers);
 			matchResults = {};
 			bindStatus = {};
+			schematicDevices.clear();
 			selectedDesignators.clear();
 			expandedDesignatorSets.clear();
 			selectedCandidateIdx = {};
@@ -4798,6 +4995,7 @@
 		bomData = [];
 		matchResults = {};
 		bindStatus = {};
+		schematicDevices.clear();
 		selectedDesignators.clear();
 		expandedDesignatorSets.clear();
 		searchInput.value = '';
@@ -4847,7 +5045,7 @@
 			editOrBind,
 			manualMatch,
 			bindGroup,
-			unbindGroup,
+			unbindGroup: k => queueEditorTask(() => unbindGroup(k)),
 			filterByStatus,
 			batchBind,
 			runDRC,
@@ -4894,7 +5092,7 @@
 			addCustomColumn,
 			removeCustomColumn,
 			reloadRenderImages,
-			locateGroup,
+			locateGroup: k => queueEditorTask(() => locateGroup(k)),
 			focusGroupRow,
 		};
 		window.editOrBind = editOrBind;
@@ -4924,6 +5122,7 @@
 			eda.sch_Event.addPrimitiveEventListener('bom-smart-match-cache-invalidation', 'all', () => {
 				renderImageCache.clear();
 				deviceAssociationCache.clear();
+				previewDeviceCache.clear();
 				searchCache.clear();
 			});
 		}
@@ -4953,7 +5152,7 @@
 			const getAllPages = document.getElementById('getAllPages')?.checked ?? false;
 			if (!getAllPages)
 				Object.keys(primitiveIdToDocumentUuid).forEach(key => delete primitiveIdToDocumentUuid[key]);
-			const components = await getSchematicComponents(getAllPages);
+			const components = await queueEditorTask(() => getSchematicComponents(getAllPages));
 			if (!components || components.length === 0) {
 				showToast(i18n('当前原理图中没有器件'), 'error');
 				statusText.innerHTML = `<span class="status-dot disconnected"></span>${i18n('无器件数据')}`;
@@ -4965,86 +5164,51 @@
 			// 提取器件数据
 			const rows = [];
 			const preBindStatus = {}; // 记录已绑定的器件
+			const sourceDevices = new Map();
 			for (const comp of components) {
 				const designator = comp.getState_Designator() ?? '';
 				const primitiveId = comp.getState_PrimitiveId() ?? '';
 				if (!designator.trim() && !primitiveId)
 					continue;
 
-				const componentInfo = comp.getState_Component();
-				const footprintInfo = comp.getState_Footprint();
 				const other = comp.getState_OtherProperty();
+				const deviceInfo = getSchematicDeviceInfo(comp, other);
 
 				const effectiveDesig = (designator.trim() && !designator.includes('?'))
 					? designator
 					: `[${primitiveId}]`;
 
 				const instanceKey = makeInstanceKey(comp.documentUuid || primitiveIdToDocumentUuid[primitiveId], primitiveId);
+				sourceDevices.set(instanceKey, deviceInfo);
 				const row = {
 					'Designator': effectiveDesig,
-					'MPN': componentInfo?.name ?? '',
-					'Value': other?.Value ?? '',
-					'Footprint': footprintInfo?.name ?? '',
-					'Manufacturer': other?.Manufacturer ?? '',
-					'Description': other?.Description ?? other?.['LCSC Part Name'] ?? '',
-					'Supplier': other?.Supplier ?? '',
-					'Supplier Part': other?.['Supplier Part'] ?? '',
+					'MPN': deviceInfo.name,
+					'Component Name': comp.getState_Name() ?? '',
+					'Value': '',
+					'Footprint': deviceInfo.package,
+					'Origin Footprint': '',
+					'Symbol': deviceInfo.symbolName,
+					'Manufacturer': comp.getState_Manufacturer() ?? '',
+					'Manufacturer Part': comp.getState_ManufacturerId() ?? '',
+					'Description': '',
+					'Supplier': comp.getState_Supplier() ?? '',
+					'Supplier Part': comp.getState_SupplierId() ?? '',
 					'_primitiveId': primitiveId,
 					'_instanceKey': instanceKey,
 					'_displayDesignator': effectiveDesig,
 					'_documentUuid': comp.documentUuid || primitiveIdToDocumentUuid[primitiveId] || '',
 				};
 
-				// 将 otherProperty 所有字段加入行
-				if (other) {
-					for (const [k, v] of Object.entries(other)) {
-						if (v && !row[k]) {
-							row[k] = String(v);
-						}
-					}
+				// 自定义属性也可用于匹配，并为没有专用字段值的旧器件补齐数据。
+				for (const [key, value] of Object.entries(other ?? {})) {
+					if (!key.startsWith('_') && value != null && (!Object.hasOwn(row, key) || row[key] === ''))
+						row[key] = String(value);
 				}
+				row.Value ||= row['Component Name'];
+				row.Description ||= row['LCSC Part Name'] ?? '';
 
-				// 检测器件是否已绑定（根据用户配置的检测逻辑）
-				const hasDevice = !!componentInfo?.uuid;
-				const hasEasyedaFp = !!footprintInfo?.uuid;
-				const hasLcsc = !!(other?.LCSC || other?.['Supplier Part'] || other?.['立创编号']);
-				let isBound = false;
-				if (bindDetectMode === 'fp') {
-					isBound = hasDevice && hasEasyedaFp;
-				}
-				else if (bindDetectMode === 'lcsc') {
-					isBound = hasDevice && hasLcsc;
-				}
-				else if (bindDetectMode === 'fp_or_lcsc') {
-					isBound = hasDevice && (hasEasyedaFp || hasLcsc);
-				}
-				else {
-					isBound = hasDevice;
-				}
-
-				if (isBound) {
-					const devName = componentInfo.name || '';
-					const fpName = footprintInfo?.name || other?.['Origin Footprint'] || '';
-					const lcscPart = other?.LCSC || other?.['Supplier Part'] || other?.['立创编号'] || '';
-					const mfr = other?.Manufacturer || '';
-					const symbolInfo = comp.getState_Symbol();
-					preBindStatus[instanceKey] = {
-						bound: true,
-						deviceInfo: {
-							name: devName,
-							symbolName: symbolInfo?.name || '',
-							package: fpName,
-							lcsc: lcscPart,
-							manufacturer: mfr,
-							libraryUuid: componentInfo.libraryUuid || '',
-							uuid: componentInfo.uuid,
-							symbolUuid: symbolInfo?.uuid || '',
-							symbolLibraryUuid: symbolInfo?.libraryUuid || '',
-							footprintUuid: footprintInfo?.uuid || '',
-							footprintLibraryUuid: footprintInfo?.libraryUuid || '',
-						},
-					};
-				}
+				if (isSchematicDeviceBound(deviceInfo))
+					preBindStatus[instanceKey] = { bound: true, deviceInfo };
 
 				rows.push(row);
 			}
@@ -5053,6 +5217,7 @@
 			bomData = [];
 			matchResults = {};
 			bindStatus = {};
+			schematicDevices = sourceDevices;
 			selectedDesignators.clear();
 			expandedDesignatorSets.clear();
 			selectedCandidateIdx = {};
@@ -5063,7 +5228,7 @@
 			Object.assign(bindStatus, preBindStatus);
 
 			// 分组
-			const headers = Object.keys(rows[0] || {});
+			const headers = [...new Set(rows.flatMap(row => Object.keys(row)))];
 			bomData = groupBomItems(rows, headers);
 
 			// 构建 实例键 → primitiveId 映射
@@ -5091,7 +5256,7 @@
 	 */
 	async function fetchSchematicPrimitiveIds() {
 		try {
-			const comps = await getSchematicComponents(true);
+			const comps = await queueEditorTask(() => getSchematicComponents(true));
 			if (!comps || !comps.length)
 				return;
 
@@ -5107,6 +5272,7 @@
 					key: makeInstanceKey(c.documentUuid || primitiveIdToDocumentUuid[pid], pid),
 					pid,
 					documentName: c.documentName || '',
+					deviceInfo: getSchematicDeviceInfo(c),
 				};
 				if (d && !d.includes('?')) {
 					desigMap[d] = desigMap[d] || [];
@@ -5137,6 +5303,9 @@
 						labels[match.key] = matches.length > 1 && match.documentName ? `${label} (${match.documentName})` : label;
 						primitiveIds[match.key] = match.pid;
 						designatorToPrimitiveId[match.key] = match.pid;
+						schematicDevices.set(match.key, match.deviceInfo);
+						if (isSchematicDeviceBound(match.deviceInfo))
+							bindStatus[match.key] = { bound: true, deviceInfo: match.deviceInfo };
 					}
 				}
 				g.designatorList = identities;
